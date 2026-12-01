@@ -3,6 +3,7 @@
 package com.spendflow.app
 
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -12,6 +13,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
@@ -32,34 +35,45 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.DateFormatSymbols
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 // ==========================================================
 // 1. THEME
@@ -67,7 +81,6 @@ import kotlin.math.abs
 val BgOLED = Color(0xFF030303)
 val SurfaceDark = Color(0xFF111114)
 val SurfaceElevated = Color(0xFF1B1B20)
-val GlassBorder = Color.White.copy(alpha = 0.09f)
 val BorderSubtle = Color.White.copy(alpha = 0.08f)
 val TextPrimary = Color(0xFFF8FAFC)
 val TextMuted = Color(0xFF8B929D)
@@ -75,6 +88,8 @@ val AccentNeon = Color(0xFF6366F1)
 val AccentPurple = Color(0xFFA855F7)
 val IncomeNeon = Color(0xFF10B981)
 val ExpenseNeon = Color(0xFFF43F5E)
+val Amber = Color(0xFFF59E0B)
+val Sky = Color(0xFF38BDF8)
 
 val CategoryColors = listOf(
     Color(0xFFF43F5E), Color(0xFFF97316), Color(0xFFEAB308), Color(0xFF10B981),
@@ -92,7 +107,12 @@ private val AppColors = darkColorScheme(
     primary = AccentNeon, onPrimary = Color.White,
     background = BgOLED, onBackground = TextPrimary,
     surface = SurfaceDark, onSurface = TextPrimary,
-    surfaceVariant = SurfaceElevated, onSurfaceVariant = TextMuted
+    surfaceVariant = SurfaceElevated, onSurfaceVariant = TextMuted,
+    primaryContainer = Color(0xFF312E81), onPrimaryContainer = Color.White,
+    secondaryContainer = SurfaceElevated, onSecondaryContainer = TextPrimary,
+    tertiaryContainer = Color(0xFF3B0764), onTertiaryContainer = Color.White,
+    surfaceContainerHigh = SurfaceElevated, surfaceContainerHighest = Color(0xFF26262E),
+    outline = Color(0xFF3A3A44), outlineVariant = Color(0xFF2A2A32)
 )
 
 // Stored as plain ARGB. Old saved data (packed Compose value) is migrated on read.
@@ -130,8 +150,16 @@ sealed interface ListEntry { val key: String }
 data class DayHeader(val label: String, val net: Double, override val key: String) : ListEntry
 data class TxEntry(val tx: ExpenseTx) : ListEntry { override val key: String get() = tx.id }
 
-class CatSlice(val id: String, val cat: Category?, val amount: Double)
-class DayBar(val label: String, val amount: Double)
+class CatSlice(val id: String, val cat: Category?, val amount: Double, val count: Int)
+class Bucket(val label: String, val amount: Double)
+class Heat(val amounts: DoubleArray, val max: Double, val todayIndex: Int)
+class Tile(val icon: ImageVector, val label: String, val value: String, val sub: String, val color: Color)
+class Insights(
+    val total: Double, val income: Double, val prevTotal: Double?, val slices: List<CatSlice>,
+    val avgPerDay: Double, val projection: Double?, val activeDays: Int, val busiestDay: String,
+    val wdLabels: List<String>, val wdValues: List<Double>, val wdBest: Int,
+    val biggest: ExpenseTx?, val avgTx: Double, val count: Int
+)
 
 // ==========================================================
 // 3. VIEWMODEL (serialized, race-free persistence)
@@ -147,6 +175,12 @@ class SpendViewModel : ViewModel() {
     private val _categories = MutableStateFlow<List<Category>>(emptyList())
     val categories: StateFlow<List<Category>> = _categories.asStateFlow()
 
+    private val _budget = MutableStateFlow(0.0)
+    val budget: StateFlow<Double> = _budget.asStateFlow()
+
+    private val _guideSeen = MutableStateFlow<Boolean?>(null)
+    val guideSeen: StateFlow<Boolean?> = _guideSeen.asStateFlow()
+
     fun init(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences("spendflow_v2_db", Context.MODE_PRIVATE)
@@ -156,6 +190,8 @@ class SpendViewModel : ViewModel() {
             val txs = runCatching { readTransactions(p) }.getOrElse { emptyList() }
             _categories.update { cur -> (cats + cur).distinctBy { it.id } }
             _transactions.update { cur -> (cur + txs).distinctBy { it.id }.sortedByDescending { it.timestamp } }
+            _budget.value = p.getString("budget", null)?.toDoubleOrNull() ?: 0.0
+            _guideSeen.value = p.getBoolean("guide_seen", false)
             ready.value = true
             if (p.getString("categories", null) == null) persistCategories()
         }
@@ -236,15 +272,28 @@ class SpendViewModel : ViewModel() {
         _categories.update { it + cat }
         persistCategories()
     }
+
+    fun setBudget(v: Double) {
+        _budget.value = v
+        prefs?.edit()?.putString("budget", v.toString())?.apply()
+    }
+
+    fun markGuideSeen() {
+        _guideSeen.value = true
+        prefs?.edit()?.putBoolean("guide_seen", true)?.apply()
+    }
 }
 
 // ==========================================================
 // 4. UTILITIES
 // ==========================================================
+const val DAY_MS = 86_400_000L
 private val inFormat: NumberFormat = NumberFormat.getNumberInstance(Locale("en", "IN")).apply { maximumFractionDigits = 2 }
 private val timeFmt = SimpleDateFormat("hh:mm a", Locale.getDefault())
 private val dayFmt = SimpleDateFormat("EEE, dd MMM", Locale.getDefault())
-private val dowFmt = SimpleDateFormat("EEE", Locale.getDefault())
+private val dayYearFmt = SimpleDateFormat("EEE, dd MMM yyyy", Locale.getDefault())
+private val dateTimeFmt = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault())
+private val monthFmt = SimpleDateFormat("MMM", Locale.getDefault())
 private val amountRegex = Regex("\\d{0,9}(\\.\\d{0,2})?")
 
 fun formatAmount(a: Double): String {
@@ -267,15 +316,36 @@ fun dayStart(ts: Long): Long {
     return midnight(c).timeInMillis
 }
 
-fun startOf(filter: TimeFilter): Long {
-    if (filter == TimeFilter.ALL) return 0L
+private fun unitOf(f: TimeFilter): Pair<Int, Int> = when (f) {
+    TimeFilter.TODAY -> Pair(Calendar.DAY_OF_MONTH, 1)
+    TimeFilter.WEEK -> Pair(Calendar.DAY_OF_MONTH, 7)
+    TimeFilter.MONTH -> Pair(Calendar.MONTH, 1)
+    TimeFilter.YEAR -> Pair(Calendar.YEAR, 1)
+    TimeFilter.ALL -> Pair(Calendar.DAY_OF_MONTH, 0)
+}
+
+fun periodStart(f: TimeFilter, offset: Int = 0): Long {
+    if (f == TimeFilter.ALL) return 0L
     val c = midnight(Calendar.getInstance())
-    when (filter) {
+    when (f) {
         TimeFilter.WEEK -> c.set(Calendar.DAY_OF_WEEK, c.firstDayOfWeek)
         TimeFilter.MONTH -> c.set(Calendar.DAY_OF_MONTH, 1)
         TimeFilter.YEAR -> c.set(Calendar.DAY_OF_YEAR, 1)
         else -> {}
     }
+    if (offset != 0) {
+        val (fld, amt) = unitOf(f)
+        c.add(fld, amt * offset)
+    }
+    return c.timeInMillis
+}
+
+fun periodEnd(f: TimeFilter, start: Long): Long {
+    if (f == TimeFilter.ALL) return Long.MAX_VALUE
+    val c = Calendar.getInstance()
+    c.timeInMillis = start
+    val (fld, amt) = unitOf(f)
+    c.add(fld, amt)
     return c.timeInMillis
 }
 
@@ -285,7 +355,27 @@ fun dayLabel(d: Long, today: Long): String {
     c.timeInMillis = today
     c.add(Calendar.DAY_OF_MONTH, -1)
     if (d == c.timeInMillis) return "Yesterday"
-    return dayFmt.format(Date(d))
+    val yNow = Calendar.getInstance().get(Calendar.YEAR)
+    c.timeInMillis = d
+    return (if (c.get(Calendar.YEAR) == yNow) dayFmt else dayYearFmt).format(Date(d))
+}
+
+fun localToUtcDay(ts: Long): Long {
+    val l = Calendar.getInstance()
+    l.timeInMillis = ts
+    val u = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+    u.clear()
+    u.set(l.get(Calendar.YEAR), l.get(Calendar.MONTH), l.get(Calendar.DAY_OF_MONTH))
+    return u.timeInMillis
+}
+
+fun mergeDate(ts: Long, utcDay: Long): Long {
+    val u = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+    u.timeInMillis = utcDay
+    val l = Calendar.getInstance()
+    l.timeInMillis = ts
+    l.set(u.get(Calendar.YEAR), u.get(Calendar.MONTH), u.get(Calendar.DAY_OF_MONTH))
+    return l.timeInMillis
 }
 
 fun buildEntries(txs: List<ExpenseTx>): List<ListEntry> {
@@ -300,20 +390,139 @@ fun buildEntries(txs: List<ExpenseTx>): List<ListEntry> {
     return out
 }
 
-fun weekBars(all: List<ExpenseTx>): List<DayBar> {
-    val c = midnight(Calendar.getInstance())
-    c.add(Calendar.DAY_OF_MONTH, -6)
-    val starts = ArrayList<Long>()
-    repeat(7) { starts.add(c.timeInMillis); c.add(Calendar.DAY_OF_MONTH, 1) }
-    val ends = starts.drop(1) + c.timeInMillis
-    return (0 until 7).map { i ->
-        DayBar(
-            dowFmt.format(Date(starts[i])).take(3),
-            all.filter { it.type == TxType.EXPENSE && it.timestamp >= starts[i] && it.timestamp < ends[i] }.sumOf { it.amount }
-        )
+fun computeInsights(filter: TimeFilter, txs: List<ExpenseTx>, all: List<ExpenseTx>, catMap: Map<String, Category>): Insights {
+    val ex = txs.filter { it.type == TxType.EXPENSE }
+    val total = ex.sumOf { it.amount }
+    val income = txs.filter { it.type == TxType.INCOME }.sumOf { it.amount }
+    val slices = ex.groupBy { it.categoryId }
+        .map { (id, l) -> CatSlice(id, catMap[id], l.sumOf { it.amount }, l.size) }
+        .sortedByDescending { it.amount }
+    val now = System.currentTimeMillis()
+    val firstTs = if (filter == TimeFilter.ALL) (txs.minOfOrNull { it.timestamp } ?: now) else periodStart(filter)
+    val elapsed = maxOf(1, ((now - dayStart(firstTs)) / DAY_MS).toInt() + 1)
+    val avg = total / elapsed
+    val projection: Double? = when (filter) {
+        TimeFilter.WEEK -> avg * 7
+        TimeFilter.MONTH -> avg * Calendar.getInstance().getActualMaximum(Calendar.DAY_OF_MONTH)
+        TimeFilter.YEAR -> avg * 365
+        else -> null
     }
+    val prev: Double? = if (filter == TimeFilter.ALL) null else {
+        val ps = periodStart(filter, -1)
+        val pe = periodStart(filter, 0)
+        all.filter { it.type == TxType.EXPENSE && it.timestamp >= ps && it.timestamp < pe }.sumOf { it.amount }
+    }
+    val arr = DoubleArray(7)
+    val cal = Calendar.getInstance()
+    for (t in ex) { cal.timeInMillis = t.timestamp; arr[cal.get(Calendar.DAY_OF_WEEK) - 1] += t.amount }
+    val first = Calendar.getInstance().firstDayOfWeek
+    val order = (0 until 7).map { (first - 1 + it) % 7 }
+    val sym = DateFormatSymbols.getInstance()
+    val wdLabels = order.map { sym.shortWeekdays[it + 1].take(3) }
+    val wdValues = order.map { arr[it] }
+    val mx = wdValues.maxOrNull() ?: 0.0
+    val best = if (mx > 0.0) wdValues.indexOf(mx) else -1
+    val busiest = if (best >= 0) sym.weekdays[order[best] + 1] else "—"
+    return Insights(
+        total, income, prev, slices, avg, projection,
+        ex.map { dayStart(it.timestamp) }.toSet().size, busiest, wdLabels, wdValues, best,
+        ex.maxByOrNull { it.amount }, if (ex.isEmpty()) 0.0 else total / ex.size, txs.size
+    )
 }
 
+fun buildTrend(filter: TimeFilter, all: List<ExpenseTx>): List<Bucket> {
+    val starts = ArrayList<Long>()
+    val labels = ArrayList<String>()
+    val c = midnight(Calendar.getInstance())
+    when (filter) {
+        TimeFilter.TODAY -> {
+            val base = periodStart(TimeFilter.TODAY)
+            val names = listOf("12a", "3a", "6a", "9a", "12p", "3p", "6p", "9p")
+            for (i in 0 until 8) { starts.add(base + i * 3 * 3600000L); labels.add(names[i]) }
+            starts.add(base + 24 * 3600000L)
+        }
+        TimeFilter.WEEK -> {
+            c.timeInMillis = periodStart(TimeFilter.WEEK)
+            repeat(7) { starts.add(c.timeInMillis); labels.add(SimpleDateFormat("EEE", Locale.getDefault()).format(Date(c.timeInMillis)).take(3)); c.add(Calendar.DAY_OF_MONTH, 1) }
+            starts.add(c.timeInMillis)
+        }
+        TimeFilter.MONTH -> {
+            c.timeInMillis = periodStart(TimeFilter.MONTH)
+            val days = c.getActualMaximum(Calendar.DAY_OF_MONTH)
+            for (i in 1..days) { starts.add(c.timeInMillis); labels.add(i.toString()); c.add(Calendar.DAY_OF_MONTH, 1) }
+            starts.add(c.timeInMillis)
+        }
+        TimeFilter.YEAR -> {
+            c.timeInMillis = periodStart(TimeFilter.YEAR)
+            repeat(12) { starts.add(c.timeInMillis); labels.add(monthFmt.format(Date(c.timeInMillis)).take(3)); c.add(Calendar.MONTH, 1) }
+            starts.add(c.timeInMillis)
+        }
+        TimeFilter.ALL -> {
+            c.timeInMillis = periodStart(TimeFilter.MONTH)
+            c.add(Calendar.MONTH, -11)
+            repeat(12) { starts.add(c.timeInMillis); labels.add(monthFmt.format(Date(c.timeInMillis)).take(3)); c.add(Calendar.MONTH, 1) }
+            starts.add(c.timeInMillis)
+        }
+    }
+    val n = labels.size
+    val sums = DoubleArray(n)
+    for (t in all) {
+        if (t.type != TxType.EXPENSE || t.timestamp < starts[0] || t.timestamp >= starts[n]) continue
+        var i = 0
+        while (i < n - 1 && t.timestamp >= starts[i + 1]) i++
+        sums[i] += t.amount
+    }
+    return (0 until n).map { Bucket(labels[it], sums[it]) }
+}
+
+fun buildHeat(all: List<ExpenseTx>): Heat {
+    val c = midnight(Calendar.getInstance())
+    val todayMs = c.timeInMillis
+    c.set(Calendar.DAY_OF_WEEK, c.firstDayOfWeek)
+    c.add(Calendar.DAY_OF_MONTH, -28)
+    val start = c.timeInMillis
+    val byDay = all.filter { it.type == TxType.EXPENSE && it.timestamp >= start }
+        .groupBy { dayStart(it.timestamp) }.mapValues { e -> e.value.sumOf { it.amount } }
+    val arr = DoubleArray(35)
+    var max = 0.0
+    var today = -1
+    for (i in 0 until 35) {
+        val ms = c.timeInMillis
+        if (ms > todayMs) arr[i] = -1.0 else { arr[i] = byDay[ms] ?: 0.0; if (arr[i] > max) max = arr[i] }
+        if (ms == todayMs) today = i
+        c.add(Calendar.DAY_OF_MONTH, 1)
+    }
+    return Heat(arr, max, today)
+}
+
+fun exportCsv(context: Context, txs: List<ExpenseTx>, catMap: Map<String, Category>) {
+    val d = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    val t = SimpleDateFormat("HH:mm", Locale.US)
+    val sb = StringBuilder("Date,Time,Type,Category,Note,Amount\n")
+    for (x in txs) {
+        sb.append(d.format(Date(x.timestamp))).append(',').append(t.format(Date(x.timestamp))).append(',')
+            .append(x.type.name).append(',').append(catMap[x.categoryId]?.name ?: "Unknown").append(',')
+            .append("\"").append(x.title.replace("\"", "\"\"")).append("\"").append(',')
+            .append(trimAmount(x.amount)).append('\n')
+    }
+    val i = Intent(Intent.ACTION_SEND)
+    i.type = "text/plain"
+    i.putExtra(Intent.EXTRA_SUBJECT, "SpendFlow export")
+    i.putExtra(Intent.EXTRA_TEXT, sb.toString())
+    context.startActivity(Intent.createChooser(i, "Export records"))
+}
+
+private fun idxFor(x: Float, w: Float, n: Int): Int =
+    if (n <= 1) 0 else (x / (w / n)).toInt().coerceIn(0, n - 1)
+
+private fun DrawScope.label(tm: TextMeasurer, text: String, cx: Float, y: Float, color: Color) {
+    val r = tm.measure(text, TextStyle(color = color, fontSize = 10.sp))
+    drawText(r, topLeft = Offset(cx - r.size.width / 2f, y))
+}
+
+// ==========================================================
+// 5. MODIFIERS
+// ==========================================================
 @Composable
 fun Modifier.pressable(onClick: () -> Unit): Modifier {
     val source = remember { MutableInteractionSource() }
@@ -329,8 +538,37 @@ fun Modifier.pressable(onClick: () -> Unit): Modifier {
         )
 }
 
+@Composable
+fun Modifier.entrance(delayMs: Int = 0): Modifier {
+    val a = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        delay(delayMs.toLong())
+        a.animateTo(1f, tween(450, easing = FastOutSlowInEasing))
+    }
+    return this.graphicsLayer { alpha = a.value; translationY = (1f - a.value) * 40f }
+}
+
+fun Modifier.glassBorder(shape: Shape, alpha: Float = 0.16f): Modifier =
+    this.border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha), Color.White.copy(0.03f))), shape)
+
+@Composable
+fun Aurora() {
+    val t = rememberInfiniteTransition(label = "aurora")
+    val p by t.animateFloat(0f, 1f, infiniteRepeatable(tween(16000, easing = LinearEasing), RepeatMode.Reverse), label = "p")
+    Box(
+        Modifier.fillMaxSize().drawBehind {
+            val w = size.width
+            val h = size.height
+            val c1 = Offset(w * (0.1f + 0.5f * p), h * 0.05f)
+            val c2 = Offset(w * (0.95f - 0.5f * p), h * 0.38f)
+            drawCircle(Brush.radialGradient(colors = listOf(AccentNeon.copy(0.30f), Color.Transparent), center = c1, radius = w * 0.85f), radius = w * 0.85f, center = c1)
+            drawCircle(Brush.radialGradient(colors = listOf(AccentPurple.copy(0.18f), Color.Transparent), center = c2, radius = w * 0.7f), radius = w * 0.7f, center = c2)
+        }
+    )
+}
+
 // ==========================================================
-// 5. ENTRY
+// 6. ENTRY
 // ==========================================================
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -350,12 +588,18 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
 
     val txs by vm.transactions.collectAsState()
     val categories by vm.categories.collectAsState()
+    val budget by vm.budget.collectAsState()
+    val guideSeen by vm.guideSeen.collectAsState()
 
     var tab by rememberSaveable { mutableStateOf(0) }
     var filterName by rememberSaveable { mutableStateOf(TimeFilter.MONTH.name) }
     val timeFilter = TimeFilter.valueOf(filterName)
     var showAdd by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<ExpenseTx?>(null) }
+    var showGuide by remember { mutableStateOf(false) }
+    var showBudget by remember { mutableStateOf(false) }
+
+    LaunchedEffect(guideSeen) { if (guideSeen == false) showGuide = true }
 
     val homeState = rememberLazyListState()
     val statsState = rememberLazyListState()
@@ -364,8 +608,9 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
 
     val catMap = remember(categories) { categories.associateBy { it.id } }
     val filtered = remember(txs, timeFilter) {
-        val s = startOf(timeFilter)
-        txs.filter { it.timestamp >= s }
+        val s = periodStart(timeFilter)
+        val e = periodEnd(timeFilter, s)
+        txs.filter { it.timestamp >= s && it.timestamp < e }
     }
 
     val deleteWithUndo: (ExpenseTx) -> Unit = { tx ->
@@ -377,30 +622,45 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
         }
     }
 
-    Scaffold(
-        containerColor = BgOLED,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = {
-            SnackbarHost(snackbar, modifier = Modifier.navigationBarsPadding().padding(bottom = 96.dp)) { data ->
-                Snackbar(
-                    snackbarData = data, shape = RoundedCornerShape(18.dp),
-                    containerColor = SurfaceElevated, contentColor = TextPrimary, actionColor = AccentNeon,
-                    modifier = Modifier.padding(horizontal = 20.dp)
-                )
-            }
-        }
-    ) { pad ->
-        Box(Modifier.padding(pad).fillMaxSize()) {
-            Column(Modifier.fillMaxSize().statusBarsPadding()) {
-                Header()
-                FilterRow(timeFilter) { filterName = it.name }
-                Spacer(Modifier.height(14.dp))
-                Crossfade(targetState = tab, modifier = Modifier.weight(1f), animationSpec = tween(220), label = "tab") { t ->
-                    if (t == 0) HomeScreen(filtered, catMap, timeFilter.label, homeState, { editing = it }, deleteWithUndo)
-                    else AnalyticsScreen(filtered, txs, catMap, statsState)
+    Box(Modifier.fillMaxSize().background(BgOLED)) {
+        Aurora()
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            snackbarHost = {
+                SnackbarHost(snackbar, modifier = Modifier.navigationBarsPadding().padding(bottom = 96.dp)) { data ->
+                    Snackbar(
+                        snackbarData = data, shape = RoundedCornerShape(18.dp),
+                        containerColor = SurfaceElevated, contentColor = TextPrimary, actionColor = AccentNeon,
+                        modifier = Modifier.padding(horizontal = 20.dp)
+                    )
                 }
             }
-            FloatingNav(tab, { tab = it }, { editing = null; showAdd = true }, Modifier.align(Alignment.BottomCenter))
+        ) { pad ->
+            Box(Modifier.padding(pad).fillMaxSize()) {
+                Column(Modifier.fillMaxSize().statusBarsPadding()) {
+                    Header { showGuide = true }
+                    FilterRow(timeFilter) { filterName = it.name }
+                    Spacer(Modifier.height(14.dp))
+                    AnimatedContent(
+                        targetState = tab, modifier = Modifier.weight(1f),
+                        transitionSpec = {
+                            val dir = if (targetState > initialState) 1 else -1
+                            (fadeIn(tween(260)) + slideInHorizontally(tween(320, easing = FastOutSlowInEasing)) { it / 8 * dir }) togetherWith
+                                (fadeOut(tween(160)) + slideOutHorizontally(tween(320, easing = FastOutSlowInEasing)) { -it / 8 * dir })
+                        },
+                        label = "tab"
+                    ) { t ->
+                        if (t == 0) HomeScreen(filtered, catMap, timeFilter.label, homeState, { editing = it }, deleteWithUndo)
+                        else InsightsScreen(
+                            timeFilter, filtered, txs, catMap, budget, statsState,
+                            onEditBudget = { showBudget = true },
+                            onExport = { exportCsv(context, filtered, catMap) }
+                        )
+                    }
+                }
+                FloatingNav(tab, { tab = it }, { editing = null; showAdd = true }, Modifier.align(Alignment.BottomCenter))
+            }
         }
     }
 
@@ -411,13 +671,23 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
             onSave = vm::upsertTransaction, onDelete = deleteWithUndo, onAddCategory = vm::addCategory
         )
     }
+    if (showBudget) BudgetDialog(budget, { showBudget = false }, vm::setBudget)
+    if (showGuide) GuideSheet { showGuide = false; vm.markGuideSeen() }
 }
 
 // ==========================================================
-// 6. HEADER + FILTERS
+// 7. HEADER + FILTERS
 // ==========================================================
 @Composable
-fun Header() {
+fun GlassIconButton(icon: ImageVector, desc: String, onClick: () -> Unit) {
+    Box(
+        Modifier.size(44.dp).pressable(onClick).clip(CircleShape).background(SurfaceDark).glassBorder(CircleShape),
+        contentAlignment = Alignment.Center
+    ) { Icon(icon, desc, tint = TextPrimary, modifier = Modifier.size(20.dp)) }
+}
+
+@Composable
+fun Header(onGuide: () -> Unit) {
     val greeting = remember {
         when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) {
             in 5..11 -> "Good morning"
@@ -434,10 +704,7 @@ fun Header() {
             Text(greeting, color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             Text("SpendFlow", color = TextPrimary, fontSize = 28.sp, fontWeight = FontWeight.Black)
         }
-        Box(
-            Modifier.size(44.dp).clip(CircleShape).background(Brush.linearGradient(listOf(AccentNeon, AccentPurple))),
-            contentAlignment = Alignment.Center
-        ) { Icon(Icons.Rounded.AccountBalanceWallet, null, tint = Color.White, modifier = Modifier.size(22.dp)) }
+        GlassIconButton(Icons.Rounded.Info, "Guide", onGuide)
     }
 }
 
@@ -459,7 +726,7 @@ fun FilterRow(selected: TimeFilter, onSelect: (TimeFilter) -> Unit) {
 }
 
 // ==========================================================
-// 7. HOME
+// 8. HOME
 // ==========================================================
 @Composable
 fun HomeScreen(
@@ -488,10 +755,11 @@ fun HomeScreen(
         if (entries.isEmpty()) {
             item(key = "empty") { EmptyState("Nothing here yet", "Tap + to add your first record") }
         } else {
-            items(entries, key = { it.key }, contentType = { if (it is DayHeader) 0 else 1 }) { entry ->
+            itemsIndexed(entries, key = { _, e -> e.key }, contentType = { _, e -> if (e is DayHeader) 0 else 1 }) { index, entry ->
+                val enter = if (index < 9) Modifier.entrance(index * 40) else Modifier
                 when (entry) {
-                    is DayHeader -> DayHeaderRow(entry, Modifier.animateItem())
-                    is TxEntry -> TxRow(entry.tx, catMap[entry.tx.categoryId], onEdit, onDelete, Modifier.animateItem())
+                    is DayHeader -> DayHeaderRow(entry, Modifier.animateItem().then(enter))
+                    is TxEntry -> TxRow(entry.tx, catMap[entry.tx.categoryId], onEdit, onDelete, Modifier.animateItem().then(enter))
                 }
             }
         }
@@ -508,14 +776,23 @@ fun AnimatedAmount(value: Double, fontSize: TextUnit, color: Color) {
 @Composable
 fun HeroCard(balance: Double, income: Double, expense: Double, period: String) {
     val shape = RoundedCornerShape(32.dp)
+    val t = rememberInfiniteTransition(label = "sheen")
+    val p by t.animateFloat(0f, 1f, infiniteRepeatable(tween(3200, delayMillis = 2600, easing = LinearEasing)), label = "p")
     Column(
         Modifier.fillMaxWidth().clip(shape)
             .background(Brush.linearGradient(listOf(Color(0xFF4338CA), Color(0xFF7C3AED), Color(0xFFC026D3))))
             .drawBehind {
                 drawCircle(Color.White.copy(0.10f), size.width * 0.45f, Offset(size.width * 0.95f, -size.height * 0.1f))
                 drawCircle(Color.White.copy(0.06f), size.width * 0.35f, Offset(size.width * 0.05f, size.height * 1.1f))
+                val x = size.width * (-0.4f + 1.8f * p)
+                drawRect(
+                    Brush.linearGradient(
+                        listOf(Color.Transparent, Color.White.copy(0.14f), Color.Transparent),
+                        start = Offset(x, 0f), end = Offset(x + size.width * 0.35f, size.height * 0.6f)
+                    )
+                )
             }
-            .border(1.dp, Color.White.copy(0.18f), shape).padding(24.dp),
+            .glassBorder(shape, 0.3f).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(22.dp)
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Top) {
@@ -578,6 +855,7 @@ fun TxRow(tx: ExpenseTx, cat: Category?, onEdit: (ExpenseTx) -> Unit, onDelete: 
     })
     val tint = cat?.let { decodeColor(it.color) } ?: TextMuted
     val shape = RoundedCornerShape(22.dp)
+    val whenText = remember(tx.timestamp) { dateTimeFmt.format(Date(tx.timestamp)) }
 
     SwipeToDismissBox(
         state = dismissState, modifier = modifier,
@@ -593,18 +871,21 @@ fun TxRow(tx: ExpenseTx, cat: Category?, onEdit: (ExpenseTx) -> Unit, onDelete: 
     ) {
         Row(
             Modifier.fillMaxWidth().pressable { curEdit(curTx) }
-                .clip(shape).background(SurfaceDark).border(1.dp, BorderSubtle, shape).padding(14.dp),
+                .clip(shape)
+                .background(Brush.horizontalGradient(listOf(tint.copy(0.12f), SurfaceDark, SurfaceDark)))
+                .glassBorder(shape, 0.10f).padding(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 Modifier.size(46.dp).clip(RoundedCornerShape(15.dp))
-                    .background(Brush.linearGradient(listOf(tint.copy(0.30f), tint.copy(0.12f)))),
+                    .background(Brush.linearGradient(listOf(tint.copy(0.34f), tint.copy(0.12f)))),
                 contentAlignment = Alignment.Center
             ) { Icon(CategoryIcons[cat?.iconKey] ?: Icons.Rounded.Category, null, tint = tint) }
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Text(tx.title, color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text((cat?.name ?: "Unknown") + " • " + formatTime(tx.timestamp), color = TextMuted, fontSize = 12.sp)
+                Spacer(Modifier.height(2.dp))
+                Text((cat?.name ?: "Unknown") + " • " + whenText, color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Text(
                 (if (tx.type == TxType.INCOME) "+" else "-") + formatAmount(tx.amount),
@@ -618,7 +899,7 @@ fun TxRow(tx: ExpenseTx, cat: Category?, onEdit: (ExpenseTx) -> Unit, onDelete: 
 @Composable
 fun EmptyState(title: String, sub: String) {
     Column(Modifier.fillMaxWidth().padding(vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.size(72.dp).clip(CircleShape).background(SurfaceDark).border(1.dp, BorderSubtle, CircleShape), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(72.dp).clip(CircleShape).background(SurfaceDark).glassBorder(CircleShape), contentAlignment = Alignment.Center) {
             Icon(Icons.Rounded.ReceiptLong, null, tint = TextMuted, modifier = Modifier.size(32.dp))
         }
         Spacer(Modifier.height(16.dp))
@@ -629,63 +910,297 @@ fun EmptyState(title: String, sub: String) {
 }
 
 // ==========================================================
-// 8. INSIGHTS
+// 9. INSIGHTS
 // ==========================================================
 @Composable
 fun GlassCard(modifier: Modifier = Modifier, padding: Dp = 18.dp, content: @Composable ColumnScope.() -> Unit) {
-    Column(
-        modifier.clip(RoundedCornerShape(26.dp)).background(SurfaceDark)
-            .border(1.dp, BorderSubtle, RoundedCornerShape(26.dp)).padding(padding),
-        content = content
-    )
+    val shape = RoundedCornerShape(26.dp)
+    Column(modifier.clip(shape).background(SurfaceDark).glassBorder(shape, 0.12f).padding(padding), content = content)
 }
 
 @Composable
-fun StatCard(modifier: Modifier, label: String, value: String, accent: Color) {
-    Column(
-        modifier.clip(RoundedCornerShape(20.dp)).background(SurfaceDark)
-            .border(1.dp, BorderSubtle, RoundedCornerShape(20.dp)).padding(14.dp)
+fun SectionTitle(text: String, sub: String = "") {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
-        Spacer(Modifier.height(10.dp))
-        Text(value, color = TextPrimary, fontWeight = FontWeight.Black, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(label, color = TextMuted, fontSize = 11.sp)
+        Text(text, color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+        if (sub.isNotEmpty()) Text(sub, color = TextMuted, fontSize = 12.sp)
     }
 }
 
 @Composable
-fun AnalyticsScreen(txs: List<ExpenseTx>, allTxs: List<ExpenseTx>, catMap: Map<String, Category>, state: LazyListState) {
-    val expenses = remember(txs) { txs.filter { it.type == TxType.EXPENSE } }
-    val total = remember(expenses) { expenses.sumOf { it.amount } }
-    val income = remember(txs) { txs.filter { it.type == TxType.INCOME }.sumOf { it.amount } }
-    val slices = remember(expenses, catMap) {
-        expenses.groupBy { it.categoryId }
-            .map { (id, l) -> CatSlice(id, catMap[id], l.sumOf { it.amount }) }
-            .sortedByDescending { it.amount }
+fun InsightsScreen(
+    filter: TimeFilter, txs: List<ExpenseTx>, allTxs: List<ExpenseTx>, catMap: Map<String, Category>,
+    budget: Double, state: LazyListState, onEditBudget: () -> Unit, onExport: () -> Unit
+) {
+    val ins = remember(filter, txs, allTxs, catMap) { computeInsights(filter, txs, allTxs, catMap) }
+    val trend = remember(filter, allTxs) { buildTrend(filter, allTxs) }
+    val heat = remember(allTxs) { buildHeat(allTxs) }
+    val monthSpent = remember(allTxs) {
+        val s = periodStart(TimeFilter.MONTH)
+        val e = periodEnd(TimeFilter.MONTH, s)
+        allTxs.filter { it.type == TxType.EXPENSE && it.timestamp >= s && it.timestamp < e }.sumOf { it.amount }
     }
-    val bars = remember(allTxs) { weekBars(allTxs) }
-    val largest = remember(expenses) { expenses.maxOfOrNull { it.amount } ?: 0.0 }
-    val savings = if (income > 0) (((income - total) / income) * 100).toInt().toString() + "%" else "—"
+    val tiles = remember(ins) {
+        val top = ins.slices.firstOrNull()
+        listOf(
+            Tile(Icons.Rounded.Bolt, "Avg / day", formatAmount(ins.avgPerDay), "this period", Amber),
+            if (ins.projection != null) Tile(Icons.Rounded.ShowChart, "Projected", formatAmount(ins.projection), "at this pace", Sky)
+            else Tile(Icons.Rounded.Today, "Active days", ins.activeDays.toString(), "with spending", Sky),
+            Tile(Icons.Rounded.Category, "Top category", top?.cat?.name ?: "—",
+                if (top != null && ins.total > 0) (top.amount / ins.total * 100).roundToInt().toString() + "% of spend" else "no data",
+                top?.cat?.let { decodeColor(it.color) } ?: AccentNeon),
+            Tile(Icons.Rounded.CalendarToday, "Busiest day", ins.busiestDay, "most spending", AccentPurple),
+            Tile(Icons.Rounded.Flag, "Biggest spend", formatAmount(ins.biggest?.amount ?: 0.0), ins.biggest?.title ?: "—", ExpenseNeon),
+            Tile(Icons.Rounded.Savings, "Savings rate",
+                if (ins.income > 0) ((ins.income - ins.total) / ins.income * 100).roundToInt().toString() + "%" else "—",
+                "of income kept", IncomeNeon)
+        )
+    }
 
     LazyColumn(
         state = state, modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(20.dp, 4.dp, 20.dp, 150.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item(key = "donut") { DonutCard(slices, total) }
-        item(key = "stats") {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StatCard(Modifier.weight(1f), "Records", txs.size.toString(), AccentNeon)
-                StatCard(Modifier.weight(1f), "Largest", formatAmount(largest), ExpenseNeon)
-                StatCard(Modifier.weight(1f), "Saved", savings, IncomeNeon)
+        item(key = "head") {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column {
+                    Text("Insights", color = TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Black)
+                    Text(filter.label, color = TextMuted, fontSize = 12.sp)
+                }
+                Row(
+                    Modifier.pressable(onExport).clip(RoundedCornerShape(14.dp)).background(SurfaceDark).glassBorder(RoundedCornerShape(14.dp)).padding(12.dp, 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.Share, null, tint = AccentNeon, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Export CSV", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
             }
         }
-        item(key = "week") { WeekChart(bars) }
-        item(key = "cats_title") {
-            Text("Top categories", color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 4.dp, top = 6.dp))
+        if (allTxs.isEmpty()) {
+            item(key = "none") { EmptyState("No data yet", "Add a few records to unlock insights") }
+        } else {
+            item(key = "overview") { OverviewCard(filter.label, ins.total, ins.income, ins.prevTotal) }
+            item(key = "trend") { TrendCard(trend) }
+            item(key = "budget") { BudgetCard(monthSpent, budget, onEditBudget) }
+            item(key = "tiles_title") { SectionTitle("Smart insights") }
+            item(key = "tiles") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    tiles.chunked(2).forEachIndexed { r, row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            row.forEachIndexed { c, t -> InsightTile(Modifier.weight(1f).entrance((r * 2 + c) * 70), t) }
+                        }
+                    }
+                }
+            }
+            item(key = "donut") { DonutCard(ins.slices, ins.total) }
+            item(key = "cats_title") { SectionTitle("Category breakdown", ins.slices.size.toString() + " categories") }
+            if (ins.slices.isEmpty()) item(key = "cats_empty") { EmptyState("No spending in this period", "Try another time filter") }
+            else items(ins.slices, key = { "cat_" + it.id }) { CategoryRow(it, ins.total) }
+            item(key = "weekday") {
+                BarsCard(
+                    "Weekday pattern", if (ins.wdBest >= 0) "Peak: " + ins.wdLabels[ins.wdBest] else "",
+                    ins.wdLabels, ins.wdValues, ins.wdBest
+                )
+            }
+            item(key = "heat") { HeatmapCard(heat, ins.wdLabels) }
         }
-        if (slices.isEmpty()) item(key = "cats_empty") { EmptyState("No spending yet", "Expenses will show up here") }
-        else items(slices, key = { "cat_" + it.id }) { CategoryRow(it, total) }
+    }
+}
+
+@Composable
+fun OverviewCard(label: String, total: Double, income: Double, prev: Double?) {
+    val shape = RoundedCornerShape(30.dp)
+    val delta: Double? = if (prev != null && prev > 0.0) (total - prev) / prev * 100.0 else null
+    Column(
+        Modifier.fillMaxWidth().clip(shape)
+            .background(Brush.linearGradient(listOf(Color(0xFF1E1B4B), Color(0xFF0B1020))))
+            .drawBehind { drawCircle(AccentNeon.copy(0.20f), size.width * 0.5f, Offset(size.width, 0f)) }
+            .glassBorder(shape, 0.2f).padding(22.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Top) {
+            Column {
+                Text("Spent • " + label, color = TextMuted, fontSize = 13.sp)
+                Spacer(Modifier.height(4.dp))
+                AnimatedAmount(total, 34.sp, TextPrimary)
+            }
+            if (delta != null) {
+                val up = delta > 0
+                val col = if (up) ExpenseNeon else IncomeNeon
+                Column(horizontalAlignment = Alignment.End) {
+                    Box(Modifier.clip(RoundedCornerShape(12.dp)).background(col.copy(0.18f)).padding(10.dp, 6.dp)) {
+                        Text((if (up) "▲ " else "▼ ") + abs(delta).roundToInt().toString() + "%", color = col, fontSize = 13.sp, fontWeight = FontWeight.Black)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text("vs previous", color = TextMuted, fontSize = 10.sp)
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            MiniStat(Modifier.weight(1f), "Income", formatAmount(income), IncomeNeon)
+            MiniStat(Modifier.weight(1f), "Net", formatAmount(income - total), if (income - total >= 0) IncomeNeon else ExpenseNeon)
+        }
+    }
+}
+
+@Composable
+fun MiniStat(modifier: Modifier, label: String, value: String, color: Color) {
+    Row(modifier.clip(RoundedCornerShape(18.dp)).background(Color.White.copy(0.05f)).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(color))
+        Spacer(Modifier.width(10.dp))
+        Column {
+            Text(label, color = TextMuted, fontSize = 11.sp)
+            Text(value, color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+fun TrendCard(buckets: List<Bucket>) {
+    val n = buckets.size
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(buckets) {
+        progress.snapTo(0f)
+        progress.animateTo(1f, tween(1000, easing = FastOutSlowInEasing))
+    }
+    var sel by remember(buckets) { mutableStateOf(-1) }
+    val maxV = remember(buckets) { (buckets.maxOfOrNull { it.amount } ?: 0.0).coerceAtLeast(1.0) }
+    val total = remember(buckets) { buckets.sumOf { it.amount } }
+    val tm = rememberTextMeasurer()
+    val step = if (n > 12) 5 else 1
+
+    GlassCard(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Column {
+                Text("Spending trend", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(
+                    if (sel in 0 until n) buckets[sel].label + " • " + formatAmount(buckets[sel].amount) else "Tap or drag to explore",
+                    color = if (sel >= 0) AccentNeon else TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold
+                )
+            }
+            Text(formatAmount(total), color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.height(12.dp))
+        Canvas(
+            Modifier.fillMaxWidth().height(170.dp)
+                .pointerInput(n) { detectTapGestures { o -> sel = idxFor(o.x, size.width.toFloat(), n) } }
+                .pointerInput(n) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { o -> sel = idxFor(o.x, size.width.toFloat(), n) },
+                        onHorizontalDrag = { ch, _ -> sel = idxFor(ch.position.x, size.width.toFloat(), n); ch.consume() }
+                    )
+                }
+        ) {
+            val w = size.width
+            val ch = size.height - 20.dp.toPx()
+            val top = 10.dp.toPx()
+            fun px(i: Int) = (i + 0.5f) * w / n
+            fun py(v: Double) = ch - (v / maxV).toFloat() * (ch - top)
+            for (g in 0..3) {
+                val y = top + (ch - top) * g / 3f
+                drawLine(Color.White.copy(0.05f), Offset(0f, y), Offset(w, y), 1.dp.toPx())
+            }
+            val line = Path()
+            val fill = Path()
+            for (i in 0 until n) {
+                val x = px(i)
+                val y = py(buckets[i].amount)
+                if (i == 0) { line.moveTo(x, y); fill.moveTo(x, ch); fill.lineTo(x, y) }
+                else {
+                    val x0 = px(i - 1)
+                    val y0 = py(buckets[i - 1].amount)
+                    val cx = (x0 + x) / 2f
+                    line.cubicTo(cx, y0, cx, y, x, y)
+                    fill.cubicTo(cx, y0, cx, y, x, y)
+                }
+            }
+            fill.lineTo(px(n - 1), ch)
+            fill.close()
+            clipRect(0f, 0f, w * progress.value, size.height) {
+                drawPath(fill, Brush.verticalGradient(listOf(AccentNeon.copy(0.38f), Color.Transparent), startY = top, endY = ch))
+                drawPath(line, Brush.horizontalGradient(listOf(AccentNeon, AccentPurple)), style = Stroke(3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+            if (sel in 0 until n) {
+                val x = px(sel)
+                val y = py(buckets[sel].amount)
+                drawLine(Color.White.copy(0.25f), Offset(x, top), Offset(x, ch), 1.5.dp.toPx())
+                drawCircle(Color.White, 7.dp.toPx(), Offset(x, y))
+                drawCircle(AccentNeon, 4.dp.toPx(), Offset(x, y))
+            }
+            for (i in 0 until n) {
+                if (i % step == 0) label(tm, buckets[i].label, px(i), ch + 6.dp.toPx(), if (i == sel) TextPrimary else TextMuted)
+            }
+        }
+    }
+}
+
+@Composable
+fun BudgetCard(spent: Double, budget: Double, onEdit: () -> Unit) {
+    var go by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { go = true }
+    val ratio = if (budget > 0) (spent / budget).toFloat() else 0f
+    val anim by animateFloatAsState(if (go) ratio.coerceIn(0f, 1f) else 0f, tween(900, easing = FastOutSlowInEasing), label = "budget")
+    val col = when { ratio < 0.75f -> IncomeNeon; ratio < 1f -> Amber; else -> ExpenseNeon }
+    GlassCard(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(34.dp).clip(RoundedCornerShape(11.dp)).background(col.copy(0.18f)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.Savings, null, tint = col, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.width(10.dp))
+                Text("Monthly budget", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            }
+            Box(Modifier.pressable(onEdit).clip(RoundedCornerShape(12.dp)).background(AccentNeon.copy(0.18f)).padding(12.dp, 7.dp)) {
+                Text(if (budget > 0) "Edit" else "Set", color = AccentNeon, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        if (budget <= 0.0) {
+            Text("Set a monthly limit to see how much you can safely spend each day.", color = TextMuted, fontSize = 13.sp)
+        } else {
+            val c = Calendar.getInstance()
+            val daysLeft = c.getActualMaximum(Calendar.DAY_OF_MONTH) - c.get(Calendar.DAY_OF_MONTH) + 1
+            val remaining = budget - spent
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(formatAmount(spent), color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.Black)
+                Text("  of " + formatAmount(budget), color = TextMuted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 3.dp))
+            }
+            Spacer(Modifier.height(10.dp))
+            Box(Modifier.fillMaxWidth().height(10.dp).clip(CircleShape).background(SurfaceElevated)) {
+                Box(
+                    Modifier.fillMaxWidth(anim.coerceIn(0f, 1f)).fillMaxHeight().clip(CircleShape)
+                        .background(Brush.horizontalGradient(listOf(col.copy(0.6f), col)))
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                if (remaining >= 0) formatAmount(remaining) + " left • safe to spend " + formatAmount(remaining / daysLeft) + " / day"
+                else "Over budget by " + formatAmount(-remaining),
+                color = col, fontSize = 12.sp, fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}
+
+@Composable
+fun InsightTile(modifier: Modifier, t: Tile) {
+    val shape = RoundedCornerShape(22.dp)
+    Column(
+        modifier.clip(shape)
+            .background(Brush.linearGradient(listOf(t.color.copy(0.14f), SurfaceDark)))
+            .glassBorder(shape, 0.12f).padding(14.dp)
+    ) {
+        Box(Modifier.size(32.dp).clip(RoundedCornerShape(10.dp)).background(t.color.copy(0.2f)), contentAlignment = Alignment.Center) {
+            Icon(t.icon, null, tint = t.color, modifier = Modifier.size(17.dp))
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(t.value, color = TextPrimary, fontWeight = FontWeight.Black, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(t.label, color = TextPrimary.copy(0.8f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Text(t.sub, color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -694,7 +1209,7 @@ fun DonutCard(slices: List<CatSlice>, total: Double) {
     val progress = remember { Animatable(0f) }
     LaunchedEffect(total, slices.size) {
         progress.snapTo(0f)
-        progress.animateTo(1f, tween(900, easing = FastOutSlowInEasing))
+        progress.animateTo(1f, tween(1000, easing = FastOutSlowInEasing))
     }
     GlassCard(Modifier.fillMaxWidth(), padding = 28.dp) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -728,45 +1243,6 @@ fun DonutCard(slices: List<CatSlice>, total: Double) {
 }
 
 @Composable
-fun WeekChart(bars: List<DayBar>) {
-    val progress = remember { Animatable(0f) }
-    LaunchedEffect(bars) {
-        progress.snapTo(0f)
-        progress.animateTo(1f, tween(800, easing = FastOutSlowInEasing))
-    }
-    val maxV = remember(bars) { (bars.maxOfOrNull { it.amount } ?: 0.0).coerceAtLeast(1.0) }
-    val weekTotal = remember(bars) { bars.sumOf { it.amount } }
-    GlassCard(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Last 7 days", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-            Text(formatAmount(weekTotal), color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        }
-        Spacer(Modifier.height(16.dp))
-        Canvas(Modifier.fillMaxWidth().height(110.dp)) {
-            val n = bars.size
-            val slot = size.width / n
-            val bw = slot * 0.46f
-            val minH = 6.dp.toPx()
-            bars.forEachIndexed { i, b ->
-                val h = ((b.amount / maxV).toFloat() * size.height * progress.value).coerceAtLeast(minH)
-                val x = slot * i + (slot - bw) / 2f
-                val top = size.height - h
-                val brush: Brush = when {
-                    i == n - 1 -> Brush.verticalGradient(listOf(AccentPurple, AccentNeon), startY = top, endY = size.height)
-                    b.amount > 0 -> SolidColor(Color.White.copy(0.20f))
-                    else -> SolidColor(Color.White.copy(0.06f))
-                }
-                drawRoundRect(brush = brush, topLeft = Offset(x, top), size = Size(bw, h), cornerRadius = CornerRadius(bw / 2f, bw / 2f))
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth()) {
-            bars.forEach { Text(it.label, Modifier.weight(1f), color = TextMuted, fontSize = 10.sp, textAlign = TextAlign.Center) }
-        }
-    }
-}
-
-@Composable
 fun CategoryRow(slice: CatSlice, total: Double) {
     val tint = slice.cat?.let { decodeColor(it.color) } ?: TextMuted
     val pct = if (total > 0) (slice.amount / total).toFloat() else 0f
@@ -781,7 +1257,10 @@ fun CategoryRow(slice: CatSlice, total: Double) {
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(slice.cat?.name ?: "Unknown", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                Text((pct * 100).toInt().toString() + "% of spending", color = TextMuted, fontSize = 12.sp)
+                Text(
+                    (pct * 100).roundToInt().toString() + "% • " + slice.count.toString() + " records • avg " + formatAmount(slice.amount / slice.count),
+                    color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
             }
             Text(formatAmount(slice.amount), color = TextPrimary, fontWeight = FontWeight.Black, fontSize = 15.sp)
         }
@@ -792,18 +1271,123 @@ fun CategoryRow(slice: CatSlice, total: Double) {
     }
 }
 
+@Composable
+fun BarsCard(title: String, subtitle: String, labels: List<String>, values: List<Double>, best: Int) {
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(values) {
+        progress.snapTo(0f)
+        progress.animateTo(1f, tween(900, easing = FastOutSlowInEasing))
+    }
+    val maxV = remember(values) { (values.maxOrNull() ?: 0.0).coerceAtLeast(1.0) }
+    val tm = rememberTextMeasurer()
+    GlassCard(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(title, color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text(subtitle, color = AccentNeon, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.height(14.dp))
+        Canvas(Modifier.fillMaxWidth().height(130.dp)) {
+            val n = values.size
+            val slot = size.width / n
+            val bw = slot * 0.46f
+            val ch = size.height - 20.dp.toPx()
+            val minH = 6.dp.toPx()
+            values.forEachIndexed { i, v ->
+                val h = ((v / maxV).toFloat() * ch * progress.value).coerceAtLeast(minH)
+                val x = slot * i + (slot - bw) / 2f
+                val top = ch - h
+                val brush: Brush = when {
+                    i == best -> Brush.verticalGradient(listOf(AccentPurple, AccentNeon), startY = top, endY = ch)
+                    v > 0 -> SolidColor(Color.White.copy(0.20f))
+                    else -> SolidColor(Color.White.copy(0.06f))
+                }
+                drawRoundRect(brush = brush, topLeft = Offset(x, top), size = Size(bw, h), cornerRadius = CornerRadius(bw / 2f, bw / 2f))
+                label(tm, labels[i], slot * (i + 0.5f), ch + 6.dp.toPx(), if (i == best) TextPrimary else TextMuted)
+            }
+        }
+    }
+}
+
+@Composable
+fun HeatmapCard(h: Heat, wdLabels: List<String>) {
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(h) {
+        progress.snapTo(0f)
+        progress.animateTo(1f, tween(1100, easing = FastOutSlowInEasing))
+    }
+    GlassCard(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Spending heatmap", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text("Last 5 weeks", color = TextMuted, fontSize = 12.sp)
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(Modifier.fillMaxWidth()) {
+            wdLabels.forEach { Text(it.take(1), Modifier.weight(1f), color = TextMuted, fontSize = 10.sp, textAlign = TextAlign.Center) }
+        }
+        Spacer(Modifier.height(6.dp))
+        Canvas(Modifier.fillMaxWidth().aspectRatio(1.3f)) {
+            val gap = 6.dp.toPx()
+            val cell = (size.width - gap * 6) / 7f
+            for (i in 0 until 35) {
+                val v = h.amounts[i]
+                if (v < 0) continue
+                val col = i % 7
+                val row = i / 7
+                val a = (progress.value * 1.5f - i / 35f * 0.5f).coerceIn(0f, 1f)
+                val base = if (v <= 0.0) Color.White.copy(0.05f * a)
+                else AccentNeon.copy(alpha = (0.25f + 0.75f * (v / h.max).toFloat()) * a)
+                val tl = Offset(col * (cell + gap), row * (cell + gap))
+                drawRoundRect(base, tl, Size(cell, cell), CornerRadius(8.dp.toPx(), 8.dp.toPx()))
+                if (i == h.todayIndex) drawRoundRect(Color.White.copy(0.8f * a), tl, Size(cell, cell), CornerRadius(8.dp.toPx(), 8.dp.toPx()), style = Stroke(1.5.dp.toPx()))
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("Brighter = higher spending day • outlined = today", color = TextMuted, fontSize = 11.sp)
+    }
+}
+
+@Composable
+fun BudgetDialog(current: Double, onDismiss: () -> Unit, onSave: (Double) -> Unit) {
+    var text by remember { mutableStateOf(if (current > 0) trimAmount(current) else "") }
+    AlertDialog(
+        onDismissRequest = onDismiss, containerColor = SurfaceElevated, shape = RoundedCornerShape(28.dp),
+        title = { Text("Monthly budget", color = TextPrimary, fontWeight = FontWeight.Black) },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { s -> val c = s.replace(',', '.'); if (amountRegex.matches(c)) text = c },
+                label = { Text("Limit (₹)") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                shape = RoundedCornerShape(16.dp), colors = fieldColors()
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(text.toDoubleOrNull() ?: 0.0); onDismiss() }) {
+                Text("Save", color = AccentNeon, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { if (current > 0) onSave(0.0); onDismiss() }) {
+                Text(if (current > 0) "Remove" else "Cancel", color = TextMuted)
+            }
+        }
+    )
+}
+
 // ==========================================================
-// 9. FLOATING NAV
+// 10. FLOATING NAV
 // ==========================================================
 @Composable
 fun FloatingNav(selected: Int, onSelect: (Int) -> Unit, onAdd: () -> Unit, modifier: Modifier = Modifier) {
+    val t = rememberInfiniteTransition(label = "pulse")
+    val p by t.animateFloat(0f, 1f, infiniteRepeatable(tween(2200, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "p")
     Box(
         modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 28.dp, vertical = 16.dp),
         contentAlignment = Alignment.Center
     ) {
         Row(
             Modifier.fillMaxWidth().height(66.dp).clip(RoundedCornerShape(33.dp))
-                .background(Color(0xEB121216)).border(1.dp, GlassBorder, RoundedCornerShape(33.dp))
+                .background(Color(0xEB121216)).glassBorder(RoundedCornerShape(33.dp), 0.18f)
                 .padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
         ) {
@@ -814,7 +1398,8 @@ fun FloatingNav(selected: Int, onSelect: (Int) -> Unit, onAdd: () -> Unit, modif
         Box(
             Modifier.offset(y = (-20).dp).size(60.dp)
                 .drawBehind {
-                    drawCircle(Brush.radialGradient(listOf(AccentNeon.copy(0.45f), Color.Transparent)), radius = size.minDimension * 0.95f)
+                    val r = size.minDimension * (0.85f + 0.2f * p)
+                    drawCircle(Brush.radialGradient(listOf(AccentNeon.copy(0.35f + 0.2f * p), Color.Transparent)), radius = r)
                 }
                 .pressable(onClick = onAdd)
                 .clip(CircleShape)
@@ -830,11 +1415,12 @@ fun NavItem(id: Int, selected: Int, icon: ImageVector, label: String, onSelect: 
     val sel = id == selected
     val tint by animateColorAsState(if (sel) Color.White else TextMuted, label = "navTint")
     val pill by animateColorAsState(if (sel) AccentNeon.copy(0.25f) else Color.Transparent, label = "navPill")
+    val s by animateFloatAsState(if (sel) 1.15f else 1f, spring(dampingRatio = 0.4f, stiffness = 400f), label = "navScale")
     Row(
         Modifier.pressable { onSelect(id) }.clip(RoundedCornerShape(20.dp)).background(pill).padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(icon, label, tint = tint, modifier = Modifier.size(22.dp))
+        Icon(icon, label, tint = tint, modifier = Modifier.size(22.dp).graphicsLayer { scaleX = s; scaleY = s })
         AnimatedVisibility(visible = sel) {
             Text(label, color = tint, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.padding(start = 8.dp))
         }
@@ -842,7 +1428,7 @@ fun NavItem(id: Int, selected: Int, icon: ImageVector, label: String, onSelect: 
 }
 
 // ==========================================================
-// 10. SHEETS
+// 11. SHEETS & DIALOGS
 // ==========================================================
 @Composable
 fun fieldColors() = OutlinedTextFieldDefaults.colors(
@@ -885,6 +1471,39 @@ fun CategoryChip(c: Category, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
+fun DateChip(icon: ImageVector, text: String, modifier: Modifier, onClick: () -> Unit) {
+    Row(
+        modifier.pressable(onClick).clip(RoundedCornerShape(16.dp)).background(SurfaceElevated)
+            .border(1.dp, Color.White.copy(0.14f), RoundedCornerShape(16.dp)).padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, null, tint = AccentNeon, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(text, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+fun TimeDialog(ts: Long, onDismiss: () -> Unit, onConfirm: (Int, Int) -> Unit) {
+    val c = remember { Calendar.getInstance().also { it.timeInMillis = ts } }
+    val st = rememberTimePickerState(c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE), false)
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(shape = RoundedCornerShape(28.dp), color = SurfaceElevated) {
+            Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("Select time", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Black)
+                Spacer(Modifier.height(20.dp))
+                TimePicker(state = st)
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) { Text("Cancel", color = TextMuted) }
+                    TextButton(onClick = { onConfirm(st.hour, st.minute) }) { Text("OK", color = AccentNeon, fontWeight = FontWeight.Bold) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun AddTxSheet(
     categories: List<Category>, editing: ExpenseTx?, onDismiss: () -> Unit,
     onSave: (ExpenseTx) -> Unit, onDelete: (ExpenseTx) -> Unit, onAddCategory: (Category) -> Unit
@@ -893,8 +1512,11 @@ fun AddTxSheet(
     var amtStr by remember { mutableStateOf(editing?.let { trimAmount(it.amount) } ?: "") }
     var title by remember { mutableStateOf(editing?.title ?: "") }
     var catId by remember { mutableStateOf(editing?.categoryId ?: "") }
+    var ts by remember { mutableStateOf(editing?.timestamp ?: System.currentTimeMillis()) }
     var attempted by remember { mutableStateOf(false) }
     var showCatSheet by remember { mutableStateOf(false) }
+    var showDate by remember { mutableStateOf(false) }
+    var showTime by remember { mutableStateOf(false) }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
@@ -911,8 +1533,7 @@ fun AddTxSheet(
                 ExpenseTx(
                     id = editing?.id ?: UUID.randomUUID().toString(),
                     title = title.trim().ifBlank { effectiveCat.name },
-                    amount = amount, type = type, categoryId = effectiveCat.id,
-                    timestamp = editing?.timestamp ?: System.currentTimeMillis()
+                    amount = amount, type = type, categoryId = effectiveCat.id, timestamp = ts
                 )
             )
             close()
@@ -966,6 +1587,16 @@ fun AddTxSheet(
                 modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), colors = fieldColors()
             )
 
+            Text("Date & time", color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                DateChip(Icons.Rounded.CalendarToday, dayLabel(dayStart(ts), dayStart(System.currentTimeMillis())), Modifier.weight(1.3f)) { showDate = true }
+                DateChip(Icons.Rounded.Schedule, formatTime(ts), Modifier.weight(1f)) { showTime = true }
+                Box(
+                    Modifier.pressable { ts = System.currentTimeMillis() }.clip(RoundedCornerShape(16.dp))
+                        .background(AccentNeon.copy(0.18f)).padding(horizontal = 14.dp, vertical = 15.dp)
+                ) { Text("Now", color = AccentNeon, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+            }
+
             Text("Category", color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(categories, key = { it.id }) { c ->
@@ -997,6 +1628,29 @@ fun AddTxSheet(
         }
     }
 
+    if (showDate) {
+        val pickerState = rememberDatePickerState(initialSelectedDateMillis = localToUtcDay(ts))
+        DatePickerDialog(
+            onDismissRequest = { showDate = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    pickerState.selectedDateMillis?.let { ts = mergeDate(ts, it) }
+                    showDate = false
+                }) { Text("OK", color = AccentNeon, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { showDate = false }) { Text("Cancel", color = TextMuted) } }
+        ) { DatePicker(state = pickerState) }
+    }
+    if (showTime) {
+        TimeDialog(ts, { showTime = false }) { h, m ->
+            val cc = Calendar.getInstance()
+            cc.timeInMillis = ts
+            cc.set(Calendar.HOUR_OF_DAY, h); cc.set(Calendar.MINUTE, m)
+            cc.set(Calendar.SECOND, 0); cc.set(Calendar.MILLISECOND, 0)
+            ts = cc.timeInMillis
+            showTime = false
+        }
+    }
     if (showCatSheet) AddCategorySheet({ showCatSheet = false }) { onAddCategory(it); catId = it.id }
 }
 
@@ -1023,13 +1677,7 @@ fun AddCategorySheet(onDismiss: () -> Unit, onSave: (Category) -> Unit) {
             OutlinedTextField(
                 value = name, onValueChange = { if (it.length <= 20) name = it },
                 label = { Text("Name") }, singleLine = true, isError = attempted && name.isBlank(),
-                modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary,
-                    focusedBorderColor = AccentNeon, unfocusedBorderColor = Color.White.copy(0.14f),
-                    focusedContainerColor = SurfaceDark, unfocusedContainerColor = SurfaceDark,
-                    cursorColor = AccentNeon, focusedLabelColor = AccentNeon, unfocusedLabelColor = TextMuted
-                )
+                modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), colors = fieldColors()
             )
 
             Text("Color", color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
@@ -1064,6 +1712,90 @@ fun AddCategorySheet(onDismiss: () -> Unit, onSave: (Category) -> Unit) {
                     .background(Brush.horizontalGradient(listOf(AccentNeon, AccentPurple))),
                 contentAlignment = Alignment.Center
             ) { Text("Create", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+        }
+    }
+}
+
+// ==========================================================
+// 12. GUIDE
+// ==========================================================
+class GuideItem(val icon: ImageVector, val color: Color, val title: String, val text: String)
+
+private val GuideItems = listOf(
+    GuideItem(Icons.Rounded.Add, AccentNeon, "Add a record", "Tap the glowing + button. Choose Expense or Income, enter the amount, add an optional note and pick a category."),
+    GuideItem(Icons.Rounded.Schedule, Sky, "Date & time", "Every record has a date and time. Tap the date or time chip to log something from the past or future. Tap Now to jump back to the current moment."),
+    GuideItem(Icons.Rounded.Edit, Amber, "Edit anything", "Tap any record to change its amount, note, category, type, date or time. Tap Update to save."),
+    GuideItem(Icons.Rounded.Delete, ExpenseNeon, "Swipe to delete + Undo", "Swipe a record to the left to delete it. A snackbar appears for a few seconds so you can tap Undo. You can also delete from inside the edit sheet."),
+    GuideItem(Icons.Rounded.FilterList, AccentPurple, "Time filters", "Today, This Week, This Month, This Year or All Time. The filter controls the balance card, the list and every Insights chart."),
+    GuideItem(Icons.Rounded.Category, Color(0xFFD946EF), "Custom categories", "Tap + New in the add sheet to create a category with your own name, colour and icon. It is selected automatically."),
+    GuideItem(Icons.Rounded.AccountBalanceWallet, IncomeNeon, "Balance card", "Shows income minus spending for the chosen period, with separate Income and Spent totals. The numbers count up smoothly."),
+    GuideItem(Icons.Rounded.AutoAwesome, AccentNeon, "Insights overview", "Open the Insights tab. The overview card shows total spending and a ▲▼ percentage compared with the previous period (last week, last month and so on)."),
+    GuideItem(Icons.Rounded.ShowChart, Sky, "Spending trend", "Tap or drag your finger across the trend chart to see the exact amount for each hour, day or month."),
+    GuideItem(Icons.Rounded.Savings, IncomeNeon, "Monthly budget", "Tap Set on the budget card. You will see how much is spent, how much is left and a safe amount you can spend per day. The bar turns amber and red as you approach the limit."),
+    GuideItem(Icons.Rounded.Bolt, Amber, "Smart insights", "Six tiles: average per day, projected spend at your current pace, top category, busiest weekday, biggest single spend and savings rate."),
+    GuideItem(Icons.Rounded.PieChart, ExpenseNeon, "Category breakdown", "The donut shows where your money goes. Below it, each category lists its share, number of records and average spend."),
+    GuideItem(Icons.Rounded.BarChart, AccentPurple, "Weekday pattern & heatmap", "See which weekday you spend most on, and a 5-week heatmap where brighter squares are higher-spending days."),
+    GuideItem(Icons.Rounded.Share, Sky, "Export CSV", "Tap Export CSV in Insights to share the records of the selected period to any app, such as email, Drive or WhatsApp."),
+    GuideItem(Icons.Rounded.Favorite, ExpenseNeon, "Private & offline", "All data stays on your phone. Nothing is uploaded. You can reopen this guide any time with the info button at the top.")
+)
+
+@Composable
+fun GuideCard(g: GuideItem, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(22.dp)
+    Row(
+        modifier.fillMaxWidth().clip(shape)
+            .background(Brush.horizontalGradient(listOf(g.color.copy(0.12f), SurfaceElevated)))
+            .glassBorder(shape, 0.12f).padding(16.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Box(Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).background(g.color.copy(0.2f)), contentAlignment = Alignment.Center) {
+            Icon(g.icon, null, tint = g.color, modifier = Modifier.size(22.dp))
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(g.title, color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Spacer(Modifier.height(3.dp))
+            Text(g.text, color = TextMuted, fontSize = 13.sp, lineHeight = 18.sp)
+        }
+    }
+}
+
+@Composable
+fun GuideSheet(onDismiss: () -> Unit) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val close: () -> Unit = { scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() } }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss, sheetState = sheetState,
+        containerColor = SurfaceDark, scrimColor = Color.Black.copy(0.6f)
+    ) {
+        LazyColumn(
+            contentPadding = PaddingValues(20.dp, 0.dp, 20.dp, 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item(key = "intro") {
+                Column(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        Modifier.size(72.dp).clip(RoundedCornerShape(24.dp))
+                            .background(Brush.linearGradient(listOf(AccentNeon, AccentPurple))),
+                        contentAlignment = Alignment.Center
+                    ) { Icon(Icons.Rounded.AccountBalanceWallet, null, tint = Color.White, modifier = Modifier.size(36.dp)) }
+                    Spacer(Modifier.height(14.dp))
+                    Text("Welcome to SpendFlow", color = TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Black)
+                    Spacer(Modifier.height(4.dp))
+                    Text("Everything you can do, in one place", color = TextMuted, fontSize = 13.sp)
+                }
+            }
+            itemsIndexed(GuideItems, key = { i, _ -> "g" + i }) { i, g ->
+                GuideCard(g, Modifier.entrance(minOf(i, 6) * 60))
+            }
+            item(key = "done") {
+                Box(
+                    Modifier.fillMaxWidth().padding(top = 8.dp).height(56.dp).pressable(close).clip(RoundedCornerShape(18.dp))
+                        .background(Brush.horizontalGradient(listOf(AccentNeon, AccentPurple))),
+                    contentAlignment = Alignment.Center
+                ) { Text("Got it", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+            }
         }
     }
 }
