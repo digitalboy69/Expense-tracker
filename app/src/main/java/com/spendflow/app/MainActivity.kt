@@ -6,10 +6,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -24,9 +24,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -35,144 +33,158 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.UUID
+import java.util.*
 
-// ---------------- Fintech Dark Palette ----------------
-private val BgDark = Color(0xFF090D16)
-private val SurfaceDark = Color(0xFF131B2E)
-private val SurfaceElevated = Color(0xFF1C2742)
-private val AccentIndigo = Color(0xFF6366F1)
-private val AccentViolet = Color(0xFF8B5CF6)
-private val IncomeGreen = Color(0xFF10B981)
-private val ExpenseRose = Color(0xFFF43F5E)
-private val WarningAmber = Color(0xFFF59E0B)
-private val TextPrimary = Color(0xFFF8FAFC)
-private val TextMuted = Color(0xFF94A3B8)
+// ==========================================
+// 1. MAGNETIC THEME & COLORS (OLED Pro)
+// ==========================================
+val BgOLED = Color(0xFF030303)
+val SurfaceDark = Color(0xFF111111)
+val SurfaceElevated = Color(0xFF1E1E1E)
+val BorderSubtle = Color(0xFFFFFFFF).copy(alpha = 0.08f)
+val TextPrimary = Color(0xFFF8FAFC)
+val TextMuted = Color(0xFF8B929D)
 
-// ---------------- Data Models ----------------
+val AccentNeon = Color(0xFF4F46E5)
+val AccentPurple = Color(0xFF9333EA)
+val IncomeNeon = Color(0xFF10B981)
+val ExpenseNeon = Color(0xFFF43F5E)
+
+val CategoryColors = listOf(
+    Color(0xFFF43F5E), Color(0xFFF97316), Color(0xFFEAB308), Color(0xFF10B981),
+    Color(0xFF06B6D4), Color(0xFF3B82F6), Color(0xFF8B5CF6), Color(0xFFD946EF)
+)
+val CategoryIcons = mapOf(
+    "Food" to Icons.Rounded.Restaurant, "Transport" to Icons.Rounded.DirectionsCar,
+    "Shopping" to Icons.Rounded.ShoppingBag, "Bills" to Icons.Rounded.ReceiptLong,
+    "Health" to Icons.Rounded.Favorite, "Fun" to Icons.Rounded.Movie,
+    "Home" to Icons.Rounded.Home, "Salary" to Icons.Rounded.AccountBalanceWallet,
+    "Gift" to Icons.Rounded.CardGiftcard, "Star" to Icons.Rounded.Star
+)
+
+// ==========================================
+// 2. CORE MODELS
+// ==========================================
 enum class TxType { EXPENSE, INCOME }
+enum class TimeFilter(val label: String) { TODAY("Today"), WEEK("This Week"), MONTH("This Month"), YEAR("This Year"), ALL("All Time") }
 
-enum class Category(val label: String, val icon: ImageVector, val color: Color) {
-    FOOD("Food", Icons.Rounded.Restaurant, Color(0xFFF97316)),
-    TRANSPORT("Transport", Icons.Rounded.DirectionsCar, Color(0xFF38BDF8)),
-    SHOPPING("Shopping", Icons.Rounded.ShoppingBag, Color(0xFFEC4899)),
-    BILLS("Bills", Icons.Rounded.ReceiptLong, Color(0xFFEAB308)),
-    HEALTH("Health", Icons.Rounded.Favorite, Color(0xFFEF4444)),
-    FUN("Fun", Icons.Rounded.Movie, Color(0xFFA855F7)),
-    SALARY("Salary", Icons.Rounded.AccountBalanceWallet, Color(0xFF10B981)),
-    OTHER("Other", Icons.Rounded.Category, Color(0xFF64748B))
-}
+data class Category(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val iconKey: String,
+    val color: Long // ARGB
+)
 
 data class ExpenseTx(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
     val amount: Double,
     val type: TxType,
-    val category: Category,
+    val categoryId: String,
     val timestamp: Long = System.currentTimeMillis()
 )
 
-// ---------------- Offline Native Storage ----------------
-object ExpenseStorage {
-    private const val PREF_NAME = "spendflow_native_db"
-    private const val KEY_TXS = "transactions"
-    private const val KEY_BUDGET = "monthly_budget"
-    private const val KEY_CURRENCY = "currency"
+// ==========================================
+// 3. SECURE ASYNC VIEWMODEL (Zero Lag)
+// ==========================================
+class SpendViewModel : ViewModel() {
+    private val PREFS = "spendflow_v2_db"
+    private var appContext: Context? = null
 
-    fun loadTransactions(context: Context): List<ExpenseTx> {
-        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_TXS, null) ?: return defaultSampleData()
-        val list = mutableListOf<ExpenseTx>()
-        runCatching {
+    private val _transactions = MutableStateFlow<List<ExpenseTx>>(emptyList())
+    val transactions: StateFlow<List<ExpenseTx>> = _transactions
+
+    private val _categories = MutableStateFlow<List<Category>>(emptyList())
+    val categories: StateFlow<List<Category>> = _categories
+
+    fun init(context: Context) {
+        if (appContext == null) {
+            appContext = context.applicationContext
+            viewModelScope.launch(Dispatchers.IO) {
+                loadCategories()
+                loadTransactions()
+            }
+        }
+    }
+
+    private fun loadCategories() {
+        val prefs = appContext!!.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val raw = prefs.getString("categories", null)
+        val list = mutableListOf<Category>()
+        if (raw == null) {
+            list.addAll(listOf(
+                Category(name = "Food", iconKey = "Food", color = CategoryColors[1].value.toLong()),
+                Category(name = "Transport", iconKey = "Transport", color = CategoryColors[4].value.toLong()),
+                Category(name = "Salary", iconKey = "Salary", color = CategoryColors[3].value.toLong())
+            ))
+            saveCategories(list)
+        } else {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
-                list.add(
-                    ExpenseTx(
-                        id = obj.optString("id", UUID.randomUUID().toString()),
-                        title = obj.optString("title", "Expense"),
-                        amount = obj.optDouble("amount", 0.0),
-                        type = runCatching { TxType.valueOf(obj.getString("type")) }.getOrDefault(TxType.EXPENSE),
-                        category = runCatching { Category.valueOf(obj.getString("category")) }.getOrDefault(Category.OTHER),
-                        timestamp = obj.optLong("timestamp", System.currentTimeMillis())
-                    )
-                )
+                list.add(Category(obj.getString("id"), obj.getString("name"), obj.getString("iconKey"), obj.getLong("color")))
             }
         }
-        return list.sortedByDescending { it.timestamp }
+        _categories.value = list
     }
 
-    fun saveTransactions(context: Context, list: List<ExpenseTx>) {
-        val arr = JSONArray()
-        list.forEach { tx ->
-            arr.put(
-                JSONObject().apply {
-                    put("id", tx.id)
-                    put("title", tx.title)
-                    put("amount", tx.amount)
-                    put("type", tx.type.name)
-                    put("category", tx.category.name)
-                    put("timestamp", tx.timestamp)
-                }
-            )
+    private fun saveCategories(list: List<Category>) {
+        _categories.value = list
+        viewModelScope.launch(Dispatchers.IO) {
+            val arr = JSONArray()
+            list.forEach { arr.put(JSONObject().put("id", it.id).put("name", it.name).put("iconKey", it.iconKey).put("color", it.color)) }
+            appContext!!.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("categories", arr.toString()).apply()
         }
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_TXS, arr.toString())
-            .apply()
     }
 
-    fun loadBudget(context: Context): Double =
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getFloat(KEY_BUDGET, 25000f).toDouble()
+    fun addCategory(cat: Category) = saveCategories(_categories.value + cat)
 
-    fun saveBudget(context: Context, budget: Double) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putFloat(KEY_BUDGET, budget.toFloat())
-            .apply()
+    private fun loadTransactions() {
+        val raw = appContext!!.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("txs", null) ?: return
+        val list = mutableListOf<ExpenseTx>()
+        val arr = JSONArray(raw)
+        for (i in 0 until arr.length()) {
+            val obj = arr.getJSONObject(i)
+            list.add(ExpenseTx(obj.getString("id"), obj.getString("title"), obj.getDouble("amount"), TxType.valueOf(obj.getString("type")), obj.getString("categoryId"), obj.getLong("timestamp")))
+        }
+        _transactions.value = list.sortedByDescending { it.timestamp }
     }
 
-    fun loadCurrency(context: Context): String =
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_CURRENCY, "₹") ?: "₹"
-
-    fun saveCurrency(context: Context, currency: String) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_CURRENCY, currency)
-            .apply()
+    fun saveTransaction(tx: ExpenseTx) {
+        val updated = listOf(tx) + _transactions.value
+        _transactions.value = updated
+        persistTransactions(updated)
     }
 
-    private fun defaultSampleData(): List<ExpenseTx> {
-        val now = System.currentTimeMillis()
-        return listOf(
-            ExpenseTx(title = "Monthly Salary", amount = 55000.0, type = TxType.INCOME, category = Category.SALARY, timestamp = now - 86400000L * 2),
-            ExpenseTx(title = "Coffee & Snacks", amount = 320.0, type = TxType.EXPENSE, category = Category.FOOD, timestamp = now - 3600000L * 5),
-            ExpenseTx(title = "Metro & Cab", amount = 480.0, type = TxType.EXPENSE, category = Category.TRANSPORT, timestamp = now - 3600000L * 18),
-            ExpenseTx(title = "Electricity Bill", amount = 1850.0, type = TxType.EXPENSE, category = Category.BILLS, timestamp = now - 86400000L)
-        )
+    fun deleteTransaction(id: String) {
+        val updated = _transactions.value.filterNot { it.id == id }
+        _transactions.value = updated
+        persistTransactions(updated)
+    }
+
+    private fun persistTransactions(list: List<ExpenseTx>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val arr = JSONArray()
+            list.forEach { arr.put(JSONObject().put("id", it.id).put("title", it.title).put("amount", it.amount).put("type", it.type.name).put("categoryId", it.categoryId).put("timestamp", it.timestamp)) }
+            appContext!!.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("txs", arr.toString()).apply()
+        }
     }
 }
 
-private fun formatMoney(amount: Double, currency: String): String {
-    val nf = NumberFormat.getNumberInstance(Locale.getDefault()).apply {
-        maximumFractionDigits = 2
-        minimumFractionDigits = if (amount % 1.0 == 0.0) 0 else 2
-    }
-    return "$currency${nf.format(amount)}"
-}
-
-private fun formatDate(ts: Long): String =
-    SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(ts))
-
-// ---------------- Activity Entry ----------------
+// ==========================================
+// 4. MAIN ACTIVITY & ENTRY
+// ==========================================
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -181,723 +193,365 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = AccentIndigo,
-                    secondary = AccentViolet,
-                    background = BgDark,
-                    surface = SurfaceDark,
-                    onBackground = TextPrimary,
-                    onSurface = TextPrimary
-                )
-            ) {
+            MaterialTheme(colorScheme = darkColorScheme(background = BgOLED, surface = SurfaceDark)) {
                 SpendFlowApp()
             }
         }
     }
 }
 
-// ---------------- Main App UI ----------------
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SpendFlowApp() {
+fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
     val context = LocalContext.current
-    var transactions by remember { mutableStateOf(ExpenseStorage.loadTransactions(context)) }
-    var budget by remember { mutableDoubleStateOf(ExpenseStorage.loadBudget(context)) }
-    var currency by remember { mutableStateOf(ExpenseStorage.loadCurrency(context)) }
+    LaunchedEffect(Unit) { vm.init(context) }
+
+    val txs by vm.transactions.collectAsState()
+    val categories by vm.categories.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    var selectedFilter by remember { mutableStateOf<Category?>(null) }
+    var timeFilter by remember { mutableStateOf(TimeFilter.MONTH) }
     var showAddSheet by remember { mutableStateOf(false) }
-    var showBudgetDialog by remember { mutableStateOf(false) }
 
-    val currencies = listOf("₹", "$", "€", "£")
-
-    fun addTransaction(tx: ExpenseTx) {
-        val updated = listOf(tx) + transactions
-        transactions = updated
-        ExpenseStorage.saveTransactions(context, updated)
+    val filteredTxs by remember(txs, timeFilter) {
+        derivedStateOf {
+            val cal = Calendar.getInstance()
+            val now = cal.timeInMillis
+            when (timeFilter) {
+                TimeFilter.TODAY -> cal.apply { set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0) }.timeInMillis
+                TimeFilter.WEEK -> cal.apply { set(Calendar.DAY_OF_WEEK, firstDayOfWeek) }.timeInMillis
+                TimeFilter.MONTH -> cal.apply { set(Calendar.DAY_OF_MONTH, 1) }.timeInMillis
+                TimeFilter.YEAR -> cal.apply { set(Calendar.DAY_OF_YEAR, 1) }.timeInMillis
+                TimeFilter.ALL -> 0L
+            }.let { start -> txs.filter { it.timestamp >= start } }
+        }
     }
-
-    fun deleteTransaction(id: String) {
-        val updated = transactions.filterNot { it.id == id }
-        transactions = updated
-        ExpenseStorage.saveTransactions(context, updated)
-    }
-
-    val totalIncome = transactions.filter { it.type == TxType.INCOME }.sumOf { it.amount }
-    val totalExpense = transactions.filter { it.type == TxType.EXPENSE }.sumOf { it.amount }
-    val balance = totalIncome - totalExpense
 
     Scaffold(
-        containerColor = BgDark,
-        topBar = {
+        containerColor = BgOLED,
+        bottomBar = { AppBottomNav(selectedTab) { selectedTab = it } },
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = { showAddSheet = true },
+                containerColor = AccentNeon,
+                contentColor = Color.White,
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.size(64.dp)
+            ) { Icon(Icons.Rounded.Add, null, modifier = Modifier.size(32.dp)) }
+        },
+        floatingActionButtonPosition = FabPosition.Center
+    ) { innerPadding ->
+        Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(24.dp, 16.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column {
-                    Text(
-                        text = "SpendFlow",
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = "Personal Expense Tracker",
-                        fontSize = 12.sp,
-                        color = TextMuted
-                    )
+                    Text("SpendFlow", fontSize = 26.sp, fontWeight = FontWeight.Black, color = TextPrimary)
+                    Text("Pro Analytics", fontSize = 13.sp, color = AccentNeon, fontWeight = FontWeight.Bold)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            }
+
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(horizontal = 24.dp)
+            ) {
+                items(TimeFilter.entries) { filter ->
+                    val selected = timeFilter == filter
+                    val bg by animateColorAsState(if (selected) AccentNeon else SurfaceDark)
+                    val tc by animateColorAsState(if (selected) Color.White else TextMuted)
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(12.dp))
-                            .background(SurfaceDark)
-                            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
-                            .clickable {
-                                val next = currencies[(currencies.indexOf(currency) + 1) % currencies.size]
-                                currency = next
-                                ExpenseStorage.saveCurrency(context, next)
-                            }
-                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                            .background(bg)
+                            .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { timeFilter = filter }
+                            .padding(16.dp, 10.dp)
                     ) {
-                        Text(currency, color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    }
-                    IconButton(
-                        onClick = { showBudgetDialog = true },
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(SurfaceDark)
-                    ) {
-                        Icon(Icons.Rounded.Tune, contentDescription = "Budget", tint = TextPrimary)
+                        Text(filter.label, color = tc, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     }
                 }
             }
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = { showAddSheet = true },
-                containerColor = AccentIndigo,
-                contentColor = Color.White,
-                shape = CircleShape
-            ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Add", modifier = Modifier.size(28.dp))
+
+            Spacer(Modifier.height(16.dp))
+
+            Crossfade(targetState = selectedTab, label = "TabSwitch") { tab ->
+                if (tab == 0) HomeScreen(filteredTxs, categories, vm::deleteTransaction)
+                else AnalyticsScreen(filteredTxs, categories)
             }
-        },
-        bottomBar = {
-            NavigationBar(containerColor = SurfaceDark) {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Rounded.Home, contentDescription = "Home") },
-                    label = { Text("Home") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = Color.White,
-                        selectedTextColor = AccentIndigo,
-                        indicatorColor = AccentIndigo,
-                        unselectedIconColor = TextMuted,
-                        unselectedTextColor = TextMuted
-                    )
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Rounded.PieChart, contentDescription = "Analytics") },
-                    label = { Text("Analytics") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = Color.White,
-                        selectedTextColor = AccentIndigo,
-                        indicatorColor = AccentIndigo,
-                        unselectedIconColor = TextMuted,
-                        unselectedTextColor = TextMuted
-                    )
-                )
-            }
-        }
-    ) { innerPadding ->
-        if (selectedTab == 0) {
-            HomeScreen(
-                modifier = Modifier.padding(innerPadding),
-                balance = balance,
-                income = totalIncome,
-                expense = totalExpense,
-                budget = budget,
-                currency = currency,
-                transactions = transactions,
-                selectedFilter = selectedFilter,
-                onFilterChange = { selectedFilter = it },
-                onDelete = ::deleteTransaction
-            )
-        } else {
-            AnalyticsScreen(
-                modifier = Modifier.padding(innerPadding),
-                transactions = transactions,
-                totalExpense = totalExpense,
-                budget = budget,
-                currency = currency,
-                onEditBudget = { showBudgetDialog = true }
-            )
         }
     }
 
     if (showAddSheet) {
-        AddTransactionSheet(
-            currency = currency,
-            onDismiss = { showAddSheet = false },
-            onSave = { tx ->
-                addTransaction(tx)
-                showAddSheet = false
-            }
-        )
-    }
-
-    if (showBudgetDialog) {
-        BudgetDialog(
-            currentBudget = budget,
-            currency = currency,
-            onDismiss = { showBudgetDialog = false },
-            onSave = { newBudget ->
-                budget = newBudget
-                ExpenseStorage.saveBudget(context, newBudget)
-                showBudgetDialog = false
-            }
-        )
+        AddTxSheet(categories, onDismiss = { showAddSheet = false }, onSave = vm::saveTransaction, onAddCategory = vm::addCategory)
     }
 }
 
+// ==========================================
+// 5. HOME SCREEN (Fluid Lists)
+// ==========================================
 @Composable
-fun HomeScreen(
-    modifier: Modifier,
-    balance: Double,
-    income: Double,
-    expense: Double,
-    budget: Double,
-    currency: String,
-    transactions: List<ExpenseTx>,
-    selectedFilter: Category?,
-    onFilterChange: (Category?) -> Unit,
-    onDelete: (String) -> Unit
-) {
-    val filtered = if (selectedFilter == null) transactions else transactions.filter { it.category == selectedFilter }
-    val budgetRatio = if (budget > 0) (expense / budget).toFloat().coerceIn(0f, 1f) else 0f
-    val remaining = (budget - expense).coerceAtLeast(0.0)
-    val budgetBarColor = when {
-        budgetRatio >= 1f -> ExpenseRose
-        budgetRatio >= 0.8f -> WarningAmber
-        else -> IncomeGreen
-    }
+fun HomeScreen(txs: List<ExpenseTx>, categories: List<Category>, onDelete: (String) -> Unit) {
+    val totalIn = remember(txs) { txs.filter { it.type == TxType.INCOME }.sumOf { it.amount } }
+    val totalOut = remember(txs) { txs.filter { it.type == TxType.EXPENSE }.sumOf { it.amount } }
+    val balance = totalIn - totalOut
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        // Gradient Balance Card
+    LazyColumn(contentPadding = PaddingValues(24.dp, 8.dp, 24.dp, 100.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item {
             Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(26.dp))
-                    .background(Brush.linearGradient(listOf(AccentIndigo, AccentViolet, Color(0xFF4F46E5))))
-                    .padding(22.dp)
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp))
+                    .background(Brush.linearGradient(listOf(AccentNeon, AccentPurple)))
+                    .padding(24.dp)
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
                     Column {
-                        Text("Total Balance", color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = formatMoney(balance, currency),
-                            color = Color.White,
-                            fontSize = 34.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
+                        Text("Total Balance", color = Color.White.copy(0.7f), fontSize = 14.sp)
+                        Text(formatAmount(balance), color = Color.White, fontSize = 40.sp, fontWeight = FontWeight.Black)
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        SummaryPill(
-                            modifier = Modifier.weight(1f),
-                            label = "Income",
-                            amount = formatMoney(income, currency),
-                            icon = Icons.Rounded.ArrowDownward,
-                            tint = IncomeGreen
-                        )
-                        SummaryPill(
-                            modifier = Modifier.weight(1f),
-                            label = "Spent",
-                            amount = formatMoney(expense, currency),
-                            icon = Icons.Rounded.ArrowUpward,
-                            tint = ExpenseRose
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        PillCard(Modifier.weight(1f), "In", totalIn, IncomeNeon, Icons.Rounded.SouthWest)
+                        PillCard(Modifier.weight(1f), "Out", totalOut, ExpenseNeon, Icons.Rounded.NorthEast)
                     }
                 }
             }
         }
 
-        // Monthly Budget Bar
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(SurfaceDark)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Monthly Budget", color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "${formatMoney(remaining, currency)} left",
-                        color = budgetBarColor,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                LinearProgressIndicator(
-                    progress = { budgetRatio },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(8.dp)
-                        .clip(RoundedCornerShape(8.dp)),
-                    color = budgetBarColor,
-                    trackColor = SurfaceElevated
-                )
-                Text(
-                    "${formatMoney(expense, currency)} spent of ${formatMoney(budget, currency)}",
-                    color = TextMuted,
-                    fontSize = 11.sp
-                )
-            }
-        }
+        item { Text("Transactions", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp)) }
 
-        // Category Filters
-        item {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                item {
-                    FilterChip(
-                        selected = selectedFilter == null,
-                        onClick = { onFilterChange(null) },
-                        label = { Text("All") },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = AccentIndigo,
-                            selectedLabelColor = Color.White,
-                            containerColor = SurfaceDark,
-                            labelColor = TextMuted
-                        )
-                    )
-                }
-                items(Category.entries) { cat ->
-                    FilterChip(
-                        selected = selectedFilter == cat,
-                        onClick = { onFilterChange(if (selectedFilter == cat) null else cat) },
-                        label = { Text(cat.label) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = cat.color,
-                            selectedLabelColor = Color.White,
-                            containerColor = SurfaceDark,
-                            labelColor = TextMuted
-                        )
-                    )
-                }
-            }
-        }
-
-        item {
-            Text(
-                text = "Transactions (${filtered.size})",
-                color = TextMuted,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-        }
-
-        if (filtered.isEmpty()) {
+        if (txs.isEmpty()) {
             item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(SurfaceDark)
-                        .padding(32.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("No transactions yet. Tap + to add one!", color = TextMuted, fontSize = 14.sp)
+                Box(Modifier.fillMaxWidth().height(200.dp), contentAlignment = Alignment.Center) {
+                    Text("No transactions in this period.", color = TextMuted)
                 }
             }
         } else {
-            items(filtered, key = { it.id }) { tx ->
-                TransactionRow(tx = tx, currency = currency, onDelete = { onDelete(tx.id) })
+            items(txs, key = { it.id }) { tx ->
+                val cat = categories.find { it.id == tx.categoryId }
+                Row(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
+                        .background(SurfaceDark).border(1.dp, BorderSubtle, RoundedCornerShape(20.dp))
+                        .clickable { onDelete(tx.id) }.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.size(48.dp).clip(CircleShape).background((cat?.color?.let { Color(it.toULong()) } ?: Color.Gray).copy(0.15f)), contentAlignment = Alignment.Center) {
+                        Icon(CategoryIcons[cat?.iconKey] ?: Icons.Rounded.Category, null, tint = cat?.color?.let { Color(it.toULong()) } ?: Color.White)
+                    }
+                    Spacer(Modifier.width(16.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(tx.title, color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${cat?.name ?: "Unknown"} • ${formatTime(tx.timestamp)}", color = TextMuted, fontSize = 12.sp)
+                    }
+                    Text(
+                        (if(tx.type == TxType.INCOME) "+" else "-") + formatAmount(tx.amount), 
+                        color = if(tx.type == TxType.INCOME) IncomeNeon else TextPrimary, 
+                        fontWeight = FontWeight.Black, 
+                        fontSize = 16.sp
+                    )
+                }
             }
         }
-
-        item { Spacer(Modifier.height(76.dp)) }
     }
 }
 
 @Composable
-fun SummaryPill(
-    modifier: Modifier,
-    label: String,
-    amount: String,
-    icon: ImageVector,
-    tint: Color
-) {
-    Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color.Black.copy(alpha = 0.22f))
-            .padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(CircleShape)
-                .background(tint.copy(alpha = 0.2f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(18.dp))
-        }
+fun PillCard(modifier: Modifier, label: String, amt: Double, color: Color, icon: ImageVector) {
+    Row(modifier.clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(0.2f)).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, tint = color, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(8.dp))
         Column {
-            Text(label, color = Color.White.copy(alpha = 0.75f), fontSize = 11.sp)
-            Text(amount, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(label, color = Color.White.copy(0.6f), fontSize = 11.sp)
+            Text(formatAmount(amt), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1)
         }
     }
 }
 
+// ==========================================
+// 6. ANALYTICS SCREEN (Animated Donut)
+// ==========================================
 @Composable
-fun TransactionRow(tx: ExpenseTx, currency: String, onDelete: () -> Unit) {
-    val isIncome = tx.type == TxType.INCOME
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(SurfaceDark)
-            .padding(14.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(44.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(tx.category.color.copy(alpha = 0.16f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(tx.category.icon, contentDescription = tx.category.label, tint = tx.category.color)
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(tx.title, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${tx.category.label} • ${formatDate(tx.timestamp)}", color = TextMuted, fontSize = 12.sp)
-        }
-        Column(horizontalAlignment = Alignment.End) {
-            Text(
-                text = (if (isIncome) "+" else "-") + formatMoney(tx.amount, currency),
-                color = if (isIncome) IncomeGreen else ExpenseRose,
-                fontWeight = FontWeight.Bold,
-                fontSize = 15.sp
-            )
-            Icon(
-                imageVector = Icons.Rounded.Delete,
-                contentDescription = "Delete",
-                tint = TextMuted.copy(alpha = 0.6f),
-                modifier = Modifier
-                    .padding(top = 4.dp)
-                    .size(18.dp)
-                    .clickable { onDelete() }
-            )
-        }
-    }
-}
+fun AnalyticsScreen(txs: List<ExpenseTx>, categories: List<Category>) {
+    val expenses = txs.filter { it.type == TxType.EXPENSE }
+    val total = expenses.sumOf { it.amount }
+    val grouped = expenses.groupBy { it.categoryId }.mapValues { it.value.sumOf { tx -> tx.amount } }.toList().sortedByDescending { it.second }
 
-@Composable
-fun AnalyticsScreen(
-    modifier: Modifier,
-    transactions: List<ExpenseTx>,
-    totalExpense: Double,
-    budget: Double,
-    currency: String,
-    onEditBudget: () -> Unit
-) {
-    val grouped = transactions
-        .filter { it.type == TxType.EXPENSE }
-        .groupBy { it.category }
-        .mapValues { (_, list) -> list.sumOf { it.amount } }
-        .entries
-        .sortedByDescending { it.value }
-
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
+    LazyColumn(contentPadding = PaddingValues(24.dp, 8.dp, 24.dp, 100.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(SurfaceDark)
-                    .padding(22.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Text("Spending Breakdown", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.size(190.dp)) {
-                    Canvas(modifier = Modifier.size(170.dp)) {
-                        val stroke = 28.dp.toPx()
-                        if (totalExpense <= 0.0) {
-                            drawArc(
-                                color = SurfaceElevated,
-                                startAngle = 0f,
-                                sweepAngle = 360f,
-                                useCenter = false,
-                                style = Stroke(width = stroke)
-                            )
-                        } else {
-                            var startAngle = -90f
-                            grouped.forEach { (cat, amt) ->
-                                val sweep = (amt / totalExpense * 360.0).toFloat()
-                                drawArc(
-                                    color = cat.color,
-                                    startAngle = startAngle,
-                                    sweepAngle = (sweep - 2f).coerceAtLeast(1f),
-                                    useCenter = false,
-                                    style = Stroke(width = stroke, cap = StrokeCap.Butt)
-                                )
-                                startAngle += sweep
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(SurfaceDark).border(1.dp, BorderSubtle, RoundedCornerShape(28.dp)).padding(32.dp), contentAlignment = Alignment.Center) {
+                var animTrigger by remember { mutableStateOf(false) }
+                LaunchedEffect(grouped) { animTrigger = false; kotlinx.coroutines.delay(50); animTrigger = true }
+                val animSweep by animateFloatAsState(if (animTrigger) 360f else 0f, tween(1200, easing = FastOutSlowInEasing), label = "chart")
+
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.size(220.dp)) {
+                    Canvas(Modifier.fillMaxSize()) {
+                        val strW = 40.dp.toPx()
+                        if (total == 0.0) drawArc(SurfaceElevated, 0f, animSweep, false, style = Stroke(strW, cap = StrokeCap.Round))
+                        else {
+                            var start = -90f
+                            grouped.forEach { (cId, amt) ->
+                                val sweep = (amt / total * animSweep).toFloat()
+                                val cColor = categories.find { it.id == cId }?.color?.let { Color(it.toULong()) } ?: Color.Gray
+                                drawArc(cColor, start, sweep - 2f.coerceAtMost(sweep), false, style = Stroke(strW, cap = StrokeCap.Round))
+                                start += sweep
                             }
                         }
                     }
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("Total Spent", color = TextMuted, fontSize = 12.sp)
-                        Text(formatMoney(totalExpense, currency), color = TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
+                        Text("Spent", color = TextMuted, fontSize = 14.sp)
+                        Text(formatAmount(total), color = TextPrimary, fontWeight = FontWeight.Black, fontSize = 24.sp)
                     }
-                }
-                Button(
-                    onClick = onEditBudget,
-                    colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Text("Monthly Limit: ${formatMoney(budget, currency)} (Edit)", color = TextPrimary)
                 }
             }
         }
+        
+        item { Text("Top Categories", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 16.dp)) }
 
-        items(grouped) { (cat, amt) ->
-            val pct = if (totalExpense > 0) (amt / totalExpense).toFloat() else 0f
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(SurfaceDark)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Icon(cat.icon, contentDescription = cat.label, tint = cat.color, modifier = Modifier.size(20.dp))
-                        Text(cat.label, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+        items(grouped) { (cId, amt) ->
+            val cat = categories.find { it.id == cId }
+            val cColor = cat?.color?.let { Color(it.toULong()) } ?: Color.Gray
+            val pct = if (total > 0) (amt / total).toFloat() else 0f
+            val animPct by animateFloatAsState(pct, tween(1000), label = "bar")
+            
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(SurfaceDark).padding(16.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(CategoryIcons[cat?.iconKey] ?: Icons.Rounded.Category, null, tint = cColor, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(cat?.name ?: "Unknown", color = TextPrimary, fontWeight = FontWeight.Bold)
                     }
-                    Text(
-                        "${formatMoney(amt, currency)} (${(pct * 100).toInt()}%)",
-                        color = TextPrimary,
-                        fontWeight = FontWeight.Bold
+                    Text("${formatAmount(amt)} (${(pct*100).toInt()}%)", color = TextPrimary, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(10.dp))
+                LinearProgressIndicator(animPct, Modifier.fillMaxWidth().height(6.dp).clip(CircleShape), color = cColor, trackColor = SurfaceElevated)
+            }
+        }
+    }
+}
+
+// ==========================================
+// 7. BOTTOM NAVIGATION (Floating & Glass)
+// ==========================================
+@Composable
+fun AppBottomNav(selected: Int, onSelect: (Int) -> Unit) {
+    Box(Modifier.fillMaxWidth().padding(horizontal = 40.dp, vertical = 24.dp).clip(RoundedCornerShape(30.dp)).background(SurfaceDark.copy(0.9f)).border(1.dp, BorderSubtle, RoundedCornerShape(30.dp))) {
+        Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+            NavBtn(0, selected, Icons.Rounded.Home, onSelect)
+            Spacer(Modifier.width(50.dp))
+            NavBtn(1, selected, Icons.Rounded.PieChart, onSelect)
+        }
+    }
+}
+
+@Composable
+fun NavBtn(id: Int, selected: Int, icon: ImageVector, onSelect: (Int) -> Unit) {
+    val isSel = id == selected
+    val color by animateColorAsState(if (isSel) AccentNeon else TextMuted)
+    IconButton(onClick = { onSelect(id) }, modifier = Modifier.size(48.dp)) {
+        Icon(icon, null, tint = color, modifier = Modifier.size(if(isSel) 28.dp else 24.dp))
+    }
+}
+
+// ==========================================
+// 8. ADD TRANSACTION & CATEGORY SHEETS
+// ==========================================
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AddTxSheet(categories: List<Category>, onDismiss: () -> Unit, onSave: (ExpenseTx) -> Unit, onAddCategory: (Category) -> Unit) {
+    var type by remember { mutableStateOf(TxType.EXPENSE) }
+    var amtStr by remember { mutableStateOf("") }
+    var title by remember { mutableStateOf("") }
+    var catId by remember { mutableStateOf(categories.firstOrNull()?.id ?: "") }
+    var showCatSheet by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = SurfaceDark) {
+        Column(Modifier.padding(24.dp).padding(bottom = 30.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Text("Add Record", fontSize = 22.sp, fontWeight = FontWeight.Black, color = TextPrimary)
+            
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(SurfaceElevated)) {
+                listOf(TxType.EXPENSE to "Expense", TxType.INCOME to "Income").forEach { (t, l) ->
+                    val sel = type == t
+                    val bg by animateColorAsState(if (sel) (if(t==TxType.EXPENSE) ExpenseNeon else IncomeNeon) else Color.Transparent)
+                    Box(Modifier.weight(1f).clip(RoundedCornerShape(16.dp)).background(bg).clickable { type = t }.padding(12.dp), contentAlignment = Alignment.Center) {
+                        Text(l, color = if(sel) Color.White else TextMuted, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            OutlinedTextField(value = amtStr, onValueChange = { amtStr = it }, label = { Text("Amount (₹)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+            OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Note (Optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Category", color = TextPrimary, fontWeight = FontWeight.Bold)
+                TextButton(onClick = { showCatSheet = true }) { Text("+ New Category", color = AccentNeon) }
+            }
+            
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(categories) { c ->
+                    val sel = catId == c.id
+                    val cColor = Color(c.color.toULong())
+                    FilterChip(
+                        selected = sel, onClick = { catId = c.id }, label = { Text(c.name) },
+                        leadingIcon = { Icon(CategoryIcons[c.iconKey] ?: Icons.Rounded.Category, null, Modifier.size(16.dp)) },
+                        colors = FilterChipDefaults.filterChipColors(selectedContainerColor = cColor, selectedLabelColor = Color.White, selectedLeadingIconColor = Color.White, containerColor = SurfaceElevated)
                     )
                 }
-                LinearProgressIndicator(
-                    progress = { pct },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(7.dp)
-                        .clip(RoundedCornerShape(8.dp)),
-                    color = cat.color,
-                    trackColor = SurfaceElevated
-                )
             }
-        }
 
-        item { Spacer(Modifier.height(76.dp)) }
+            Button(
+                onClick = { 
+                    val a = amtStr.toDoubleOrNull(); if (a != null && a > 0 && catId.isNotEmpty()) {
+                        onSave(ExpenseTx(title = title.ifBlank { categories.find{it.id==catId}?.name ?: "Record" }, amount = a, type = type, categoryId = catId))
+                        onDismiss()
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().height(56.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = AccentNeon)
+            ) { Text("Save Record", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+        }
     }
+
+    if (showCatSheet) AddCategorySheet({ showCatSheet = false }) { onAddCategory(it); catId = it.id; showCatSheet = false }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AddTransactionSheet(
-    currency: String,
-    onDismiss: () -> Unit,
-    onSave: (ExpenseTx) -> Unit
-) {
-    var txType by remember { mutableStateOf(TxType.EXPENSE) }
-    var title by remember { mutableStateOf("") }
-    var amountText by remember { mutableStateOf("") }
-    var selectedCategory by remember { mutableStateOf(Category.FOOD) }
+fun AddCategorySheet(onDismiss: () -> Unit, onSave: (Category) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var selIcon by remember { mutableStateOf(CategoryIcons.keys.first()) }
+    var selColor by remember { mutableStateOf(CategoryColors[0]) }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = SurfaceDark,
-        contentColor = TextPrimary
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 32.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text("New Transaction", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                listOf(TxType.EXPENSE to "Expense", TxType.INCOME to "Income").forEach { (type, label) ->
-                    val active = txType == type
-                    val bg = if (active) (if (type == TxType.EXPENSE) ExpenseRose else IncomeGreen) else SurfaceElevated
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(bg)
-                            .clickable {
-                                txType = type
-                                if (type == TxType.INCOME) selectedCategory = Category.SALARY
-                            }
-                            .padding(vertical = 12.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(label, color = Color.White, fontWeight = FontWeight.Bold)
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = SurfaceElevated) {
+        Column(Modifier.padding(24.dp).padding(bottom = 30.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Text("Create Category", fontSize = 20.sp, fontWeight = FontWeight.Black, color = TextPrimary)
+            OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+            
+            Text("Color", color = TextMuted)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(CategoryColors) { c ->
+                    Box(Modifier.size(40.dp).clip(CircleShape).background(c).border(if(c==selColor) 3.dp else 0.dp, Color.White, CircleShape).clickable { selColor = c })
+                }
+            }
+            
+            Text("Icon", color = TextMuted)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(CategoryIcons.keys.toList()) { k ->
+                    val isSel = k == selIcon
+                    Box(Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)).background(if(isSel) selColor else SurfaceDark).clickable { selIcon = k }, contentAlignment = Alignment.Center) {
+                        Icon(CategoryIcons[k]!!, null, tint = if(isSel) Color.White else TextMuted)
                     }
                 }
             }
 
-            OutlinedTextField(
-                value = amountText,
-                onValueChange = { amountText = it },
-                label = { Text("Amount ($currency)") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp)
-            )
-
-            // Quick amount add chips
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(100, 500, 1000, 2000).forEach { quick ->
-                    AssistChip(
-                        onClick = {
-                            val current = amountText.toDoubleOrNull() ?: 0.0
-                            amountText = (current + quick).toInt().toString()
-                        },
-                        label = { Text("+$quick", color = TextPrimary, fontSize = 12.sp) },
-                        colors = AssistChipDefaults.assistChipColors(containerColor = SurfaceElevated)
-                    )
-                }
-            }
-
-            OutlinedTextField(
-                value = title,
-                onValueChange = { title = it },
-                label = { Text("Title (e.g. Lunch, Uber, Rent)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp)
-            )
-
-            Text("Category", color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(Category.entries) { cat ->
-                    FilterChip(
-                        selected = selectedCategory == cat,
-                        onClick = { selectedCategory = cat },
-                        label = { Text(cat.label) },
-                        leadingIcon = {
-                            Icon(cat.icon, contentDescription = null, modifier = Modifier.size(16.dp))
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = cat.color,
-                            selectedLabelColor = Color.White,
-                            selectedLeadingIconColor = Color.White,
-                            containerColor = SurfaceElevated,
-                            labelColor = TextMuted,
-                            iconColor = cat.color
-                        )
-                    )
-                }
-            }
-
-            Button(
-                onClick = {
-                    val amt = amountText.toDoubleOrNull() ?: return@Button
-                    if (amt <= 0) return@Button
-                    val cleanTitle = title.trim().ifEmpty { selectedCategory.label }
-                    onSave(
-                        ExpenseTx(
-                            title = cleanTitle,
-                            amount = amt,
-                            type = txType,
-                            category = selectedCategory
-                        )
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = AccentIndigo)
-            ) {
-                Text("Save Transaction", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White)
-            }
+            Button(onClick = { if (name.isNotBlank()) onSave(Category(name = name, iconKey = selIcon, color = selColor.value.toLong())) }, modifier = Modifier.fillMaxWidth().height(56.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = AccentNeon)) { Text("Create") }
         }
     }
 }
 
-@Composable
-fun BudgetDialog(
-    currentBudget: Double,
-    currency: String,
-    onDismiss: () -> Unit,
-    onSave: (Double) -> Unit
-) {
-    var text by remember { mutableStateOf(currentBudget.toInt().toString()) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = SurfaceDark,
-        title = { Text("Monthly Budget ($currency)", color = TextPrimary) },
-        text = {
-            OutlinedTextField(
-                value = text,
-                onValueChange = { text = it },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp)
-            )
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val v = text.toDoubleOrNull()
-                    if (v != null && v > 0) onSave(v)
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = AccentIndigo)
-            ) {
-                Text("Save", color = Color.White)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = TextMuted)
-            }
-        }
-    )
+// ==========================================
+// 9. UTILITIES
+// ==========================================
+fun formatAmount(a: Double): String {
+    val nf = NumberFormat.getNumberInstance(Locale("en", "IN"))
+    nf.maximumFractionDigits = 2; nf.minimumFractionDigits = if(a%1==0.0) 0 else 2
+    return "₹${nf.format(a)}"
 }
+fun formatTime(ts: Long): String = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(ts))
