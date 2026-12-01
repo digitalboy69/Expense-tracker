@@ -1,4 +1,4 @@
-name: Build SpendFlow V2 Pro APK
+name: Build SpendFlow Pro APK (R8)
 on:
   push:
     branches: [ main, master ]
@@ -22,11 +22,11 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10'
-      - name: Compile Pro APK
-        run: gradle assembleDebug --stacktrace
+      - name: Compile R8-optimized release APK
+        run: gradle assembleRelease --stacktrace
       - name: Publish to Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v2.0.${{ github.run_number }}"
-          gh release create "$TAG" app/build/outputs/apk/debug/app-debug.apk --title "SpendFlow V2 Pro ($TAG)" --notes "Buttery smooth animations, custom categories, and Indian Currency only."
+          TAG="v3.0.${{ github.run_number }}"
+          gh release create "$TAG" app/build/outputs/apk/release/app-release.apk --title "SpendFlow Pro ($TAG)" --notes "R8-optimized build: faster, smaller, smoother."
