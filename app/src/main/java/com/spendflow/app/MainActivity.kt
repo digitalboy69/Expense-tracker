@@ -146,6 +146,22 @@ data class ExpenseTx(
     val timestamp: Long = System.currentTimeMillis()
 )
 
+data class DebtPayment(val amount: Double, val timestamp: Long)
+
+data class Debt(
+    val id: String = UUID.randomUUID().toString(),
+    val shop: String,
+    val amount: Double,
+    val reason: String,
+    val timestamp: Long = System.currentTimeMillis(),
+    val dueTs: Long = 0L,
+    val payments: List<DebtPayment> = emptyList()
+) {
+    val paid: Double get() = payments.sumOf { it.amount }
+    val remaining: Double get() = (amount - paid).coerceAtLeast(0.0)
+    val settled: Boolean get() = remaining <= 0.005
+}
+
 sealed interface ListEntry { val key: String }
 data class DayHeader(val label: String, val net: Double, override val key: String) : ListEntry
 data class TxEntry(val tx: ExpenseTx) : ListEntry { override val key: String get() = tx.id }
@@ -178,6 +194,9 @@ class SpendViewModel : ViewModel() {
     private val _budget = MutableStateFlow(0.0)
     val budget: StateFlow<Double> = _budget.asStateFlow()
 
+    private val _debts = MutableStateFlow<List<Debt>>(emptyList())
+    val debts: StateFlow<List<Debt>> = _debts.asStateFlow()
+
     private val _guideSeen = MutableStateFlow<Boolean?>(null)
     val guideSeen: StateFlow<Boolean?> = _guideSeen.asStateFlow()
 
@@ -191,6 +210,8 @@ class SpendViewModel : ViewModel() {
             _categories.update { cur -> (cats + cur).distinctBy { it.id } }
             _transactions.update { cur -> (cur + txs).distinctBy { it.id }.sortedByDescending { it.timestamp } }
             _budget.value = p.getString("budget", null)?.toDoubleOrNull() ?: 0.0
+            val loadedDebts = runCatching { readDebts(p) }.getOrElse { emptyList() }
+            _debts.update { cur -> (cur + loadedDebts).distinctBy { it.id }.sortedByDescending { it.timestamp } }
             _guideSeen.value = p.getBoolean("guide_seen", false)
             ready.value = true
             if (p.getString("categories", null) == null) persistCategories()
@@ -266,6 +287,54 @@ class SpendViewModel : ViewModel() {
     fun deleteTransaction(id: String) {
         _transactions.update { cur -> cur.filterNot { it.id == id } }
         persistTx()
+    }
+
+    private fun readDebts(p: SharedPreferences): List<Debt> {
+        val raw = p.getString("debts", null) ?: return emptyList()
+        val arr = JSONArray(raw)
+        return (0 until arr.length()).mapNotNull { i ->
+            runCatching {
+                val o = arr.getJSONObject(i)
+                val pa = o.optJSONArray("payments") ?: JSONArray()
+                Debt(
+                    o.getString("id"), o.getString("shop"), o.getDouble("amount"), o.optString("reason", ""),
+                    o.getLong("timestamp"), o.optLong("dueTs", 0L),
+                    (0 until pa.length()).map { j ->
+                        val x = pa.getJSONObject(j)
+                        DebtPayment(x.getDouble("amount"), x.getLong("timestamp"))
+                    }
+                )
+            }.getOrNull()
+        }
+    }
+
+    private fun persistDebts() {
+        val p = prefs ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            ready.first { it }
+            lock.withLock {
+                val arr = JSONArray()
+                for (d in _debts.value) {
+                    val pa = JSONArray()
+                    for (x in d.payments) pa.put(JSONObject().put("amount", x.amount).put("timestamp", x.timestamp))
+                    arr.put(
+                        JSONObject().put("id", d.id).put("shop", d.shop).put("amount", d.amount)
+                            .put("reason", d.reason).put("timestamp", d.timestamp).put("dueTs", d.dueTs).put("payments", pa)
+                    )
+                }
+                p.edit().putString("debts", arr.toString()).apply()
+            }
+        }
+    }
+
+    fun upsertDebt(d: Debt) {
+        _debts.update { cur -> (cur.filterNot { it.id == d.id } + d).sortedByDescending { it.timestamp } }
+        persistDebts()
+    }
+
+    fun deleteDebt(id: String) {
+        _debts.update { cur -> cur.filterNot { it.id == id } }
+        persistDebts()
     }
 
     fun addCategory(cat: Category) {
@@ -590,6 +659,7 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
     val categories by vm.categories.collectAsState()
     val budget by vm.budget.collectAsState()
     val guideSeen by vm.guideSeen.collectAsState()
+    val debts by vm.debts.collectAsState()
 
     var tab by rememberSaveable { mutableStateOf(0) }
     var filterName by rememberSaveable { mutableStateOf(TimeFilter.MONTH.name) }
@@ -598,11 +668,14 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
     var editing by remember { mutableStateOf<ExpenseTx?>(null) }
     var showGuide by remember { mutableStateOf(false) }
     var showBudget by remember { mutableStateOf(false) }
+    var showDebt by remember { mutableStateOf(false) }
+    var editingDebt by remember { mutableStateOf<Debt?>(null) }
 
     LaunchedEffect(guideSeen) { if (guideSeen == false) showGuide = true }
 
     val homeState = rememberLazyListState()
     val statsState = rememberLazyListState()
+    val debtsState = rememberLazyListState()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -622,6 +695,16 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
         }
     }
 
+    val deleteDebtWithUndo: (Debt) -> Unit = { d ->
+        vm.deleteDebt(d.id)
+        scope.launch {
+            snackbar.currentSnackbarData?.dismiss()
+            val r = snackbar.showSnackbar("Debt deleted", actionLabel = "Undo", duration = SnackbarDuration.Short)
+            if (r == SnackbarResult.ActionPerformed) vm.upsertDebt(d)
+        }
+    }
+    androidx.activity.compose.BackHandler(enabled = tab == 2) { tab = 0 }
+
     Box(Modifier.fillMaxSize().background(BgOLED)) {
         Aurora()
         Scaffold(
@@ -639,8 +722,8 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
         ) { pad ->
             Box(Modifier.padding(pad).fillMaxSize()) {
                 Column(Modifier.fillMaxSize().statusBarsPadding()) {
-                    Header { showGuide = true }
-                    FilterRow(timeFilter) { filterName = it.name }
+                    Header(tab == 2, debts.count { !it.settled }, { tab = if (tab == 2) 0 else 2 }) { showGuide = true }
+                    if (tab != 2) FilterRow(timeFilter) { filterName = it.name }
                     Spacer(Modifier.height(14.dp))
                     AnimatedContent(
                         targetState = tab, modifier = Modifier.weight(1f),
@@ -652,6 +735,7 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
                         label = "tab"
                     ) { t ->
                         if (t == 0) HomeScreen(filtered, catMap, timeFilter.label, homeState, { editing = it }, deleteWithUndo)
+                        else if (t == 2) DebtsScreen(debts, debtsState) { editingDebt = it; showDebt = true }
                         else InsightsScreen(
                             timeFilter, filtered, txs, catMap, budget, statsState,
                             onEditBudget = { showBudget = true },
@@ -659,7 +743,11 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
                         )
                     }
                 }
-                FloatingNav(tab, { tab = it }, { editing = null; showAdd = true }, Modifier.align(Alignment.BottomCenter))
+                FloatingNav(
+                    tab, { tab = it },
+                    { if (tab == 2) { editingDebt = null; showDebt = true } else { editing = null; showAdd = true } },
+                    Modifier.align(Alignment.BottomCenter)
+                )
             }
         }
     }
@@ -672,6 +760,14 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
         )
     }
     if (showBudget) BudgetDialog(budget, { showBudget = false }, vm::setBudget)
+    if (showDebt) {
+        DebtSheet(
+            editing = editingDebt,
+            shops = remember(debts) { debts.map { it.shop.trim() }.filter { it.isNotEmpty() }.distinctBy { it.lowercase() } },
+            onDismiss = { showDebt = false; editingDebt = null },
+            onSave = vm::upsertDebt, onDelete = deleteDebtWithUndo
+        )
+    }
     if (showGuide) GuideSheet { showGuide = false; vm.markGuideSeen() }
 }
 
@@ -687,7 +783,7 @@ fun GlassIconButton(icon: ImageVector, desc: String, onClick: () -> Unit) {
 }
 
 @Composable
-fun Header(onGuide: () -> Unit) {
+fun Header(debtsActive: Boolean, debtCount: Int, onDebts: () -> Unit, onGuide: () -> Unit) {
     val greeting = remember {
         when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) {
             in 5..11 -> "Good morning"
@@ -704,7 +800,10 @@ fun Header(onGuide: () -> Unit) {
             Text(greeting, color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             Text("SpendFlow", color = TextPrimary, fontSize = 28.sp, fontWeight = FontWeight.Black)
         }
-        GlassIconButton(Icons.Rounded.Info, "Guide", onGuide)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            DebtsButton(debtsActive, debtCount, onDebts)
+            GlassIconButton(Icons.Rounded.Info, "Guide", onGuide)
+        }
     }
 }
 
@@ -1736,6 +1835,7 @@ private val GuideItems = listOf(
     GuideItem(Icons.Rounded.PieChart, ExpenseNeon, "Category breakdown", "The donut shows where your money goes. Below it, each category lists its share, number of records and average spend."),
     GuideItem(Icons.Rounded.BarChart, AccentPurple, "Weekday pattern & heatmap", "See which weekday you spend most on, and a 5-week heatmap where brighter squares are higher-spending days."),
     GuideItem(Icons.Rounded.Share, Sky, "Export CSV", "Tap Export CSV in Insights to share the records of the selected period to any app, such as email, Drive or WhatsApp."),
+    GuideItem(Icons.Rounded.Storefront, Amber, "Debts (Udhaar)", "Tap the shop icon at the top. Tap + to note what you took on credit: which shop, how much, for what and when. Add payments as you pay back, or tap Paid in full. Set an optional pay-by date to see overdue debts in red."),
     GuideItem(Icons.Rounded.Favorite, ExpenseNeon, "Private & offline", "All data stays on your phone. Nothing is uploaded. You can reopen this guide any time with the info button at the top.")
 )
 
@@ -1797,5 +1897,362 @@ fun GuideSheet(onDismiss: () -> Unit) {
                 ) { Text("Got it", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
             }
         }
+    }
+}
+
+
+// ==========================================================
+// 13. DEBTS (UDHAAR)
+// ==========================================================
+fun Debt.isOverdue(now: Long): Boolean = !settled && dueTs > 0L && now >= dueTs + DAY_MS
+
+@Composable
+fun DebtsButton(active: Boolean, count: Int, onClick: () -> Unit) {
+    Box {
+        Box(
+            Modifier.size(44.dp).pressable(onClick).clip(CircleShape)
+                .background(if (active) AccentNeon.copy(0.3f) else SurfaceDark).glassBorder(CircleShape),
+            contentAlignment = Alignment.Center
+        ) { Icon(Icons.Rounded.Storefront, "Debts", tint = if (active) Color.White else TextPrimary, modifier = Modifier.size(20.dp)) }
+        if (count > 0) {
+            Box(
+                Modifier.align(Alignment.TopEnd).size(18.dp).clip(CircleShape).background(ExpenseNeon),
+                contentAlignment = Alignment.Center
+            ) { Text(if (count > 9) "9+" else count.toString(), color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold) }
+        }
+    }
+}
+
+@Composable
+fun DebtChip(text: String) {
+    Box(Modifier.clip(RoundedCornerShape(12.dp)).background(Color.Black.copy(0.22f)).padding(10.dp, 6.dp)) {
+        Text(text, color = Color.White.copy(0.9f), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+fun DebtHero(owed: Double, count: Int, shops: Int, overdue: Int) {
+    val shape = RoundedCornerShape(32.dp)
+    Column(
+        Modifier.fillMaxWidth().clip(shape)
+            .background(Brush.linearGradient(listOf(Color(0xFFB45309), Color(0xFFE11D48), Color(0xFF9D174D))))
+            .drawBehind { drawCircle(Color.White.copy(0.10f), size.width * 0.45f, Offset(size.width * 0.95f, -size.height * 0.1f)) }
+            .glassBorder(shape, 0.3f).padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text("Total you owe", color = Color.White.copy(0.75f), fontSize = 14.sp)
+        AnimatedAmount(owed, 38.sp, Color.White)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            DebtChip(count.toString() + " pending")
+            DebtChip(shops.toString() + (if (shops == 1) " shop" else " shops"))
+            if (overdue > 0) DebtChip(overdue.toString() + " overdue")
+        }
+    }
+}
+
+@Composable
+fun DebtsScreen(debts: List<Debt>, state: LazyListState, onOpen: (Debt) -> Unit) {
+    val now = System.currentTimeMillis()
+    val pending = remember(debts) { debts.filter { !it.settled }.sortedBy { it.timestamp } }
+    val cleared = remember(debts) { debts.filter { it.settled }.sortedByDescending { it.timestamp } }
+    val owed = remember(pending) { pending.sumOf { it.remaining } }
+    val byShop = remember(pending) {
+        pending.groupBy { it.shop.trim().lowercase() }
+            .map { (_, l) -> Pair(l.first().shop.trim(), l.sumOf { it.remaining }) }
+            .sortedByDescending { it.second }
+    }
+    val overdueCount = pending.count { it.isOverdue(now) }
+
+    LazyColumn(
+        state = state, modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(20.dp, 4.dp, 20.dp, 150.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item(key = "debt_hero") { DebtHero(owed, pending.size, byShop.size, overdueCount) }
+        if (debts.isEmpty()) {
+            item(key = "debt_empty") { EmptyState("No debts", "Tap + when you take something on credit") }
+        } else {
+            if (byShop.isNotEmpty()) {
+                item(key = "debt_shops_title") { SectionTitle("By shop", byShop.size.toString() + " shops") }
+                item(key = "debt_shops") {
+                    GlassCard(Modifier.fillMaxWidth()) {
+                        byShop.forEachIndexed { i, s ->
+                            if (i > 0) Spacer(Modifier.height(10.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text(s.first, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                Text(formatAmount(s.second), color = Amber, fontSize = 14.sp, fontWeight = FontWeight.Black)
+                            }
+                        }
+                    }
+                }
+            }
+            if (pending.isNotEmpty()) {
+                item(key = "debt_pending_title") { SectionTitle("Pending", "oldest first") }
+                items(pending, key = { "debt_" + it.id }) { DebtRow(it, now, onOpen, Modifier.animateItem()) }
+            }
+            if (cleared.isNotEmpty()) {
+                item(key = "debt_cleared_title") { SectionTitle("Paid back", cleared.size.toString() + " cleared") }
+                items(cleared, key = { "debt_" + it.id }) { DebtRow(it, now, onOpen, Modifier.animateItem()) }
+            }
+        }
+    }
+}
+
+@Composable
+fun DebtRow(d: Debt, now: Long, onOpen: (Debt) -> Unit, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(22.dp)
+    val late = d.isOverdue(now)
+    val tint = if (d.settled) IncomeNeon else if (late) ExpenseNeon else Amber
+    val whenText = remember(d.timestamp) { dateTimeFmt.format(Date(d.timestamp)) }
+    val sub = (if (d.reason.isBlank()) "No reason" else d.reason) + " • " + whenText
+    Column(
+        modifier.fillMaxWidth().pressable { onOpen(d) }.clip(shape)
+            .background(Brush.horizontalGradient(listOf(tint.copy(0.12f), SurfaceDark, SurfaceDark)))
+            .glassBorder(shape, 0.10f).padding(14.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(46.dp).clip(RoundedCornerShape(15.dp))
+                    .background(Brush.linearGradient(listOf(tint.copy(0.34f), tint.copy(0.12f)))),
+                contentAlignment = Alignment.Center
+            ) { Icon(if (d.settled) Icons.Rounded.CheckCircle else Icons.Rounded.Storefront, null, tint = tint) }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(d.shop, color = if (d.settled) TextMuted else TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(2.dp))
+                Text(sub, color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.width(8.dp))
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    formatAmount(if (d.settled) d.amount else d.remaining),
+                    color = if (d.settled) TextMuted else TextPrimary, fontWeight = FontWeight.Black, fontSize = 15.sp, maxLines = 1
+                )
+                if (!d.settled && d.paid > 0.0) Text("of " + formatAmount(d.amount), color = TextMuted, fontSize = 11.sp)
+                if (late) Text("Overdue", color = ExpenseNeon, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                else if (!d.settled && d.dueTs > 0L) Text("Due " + dayLabel(d.dueTs, dayStart(now)), color = Amber, fontSize = 11.sp)
+            }
+        }
+        if (!d.settled && d.paid > 0.0 && d.amount > 0.0) {
+            Spacer(Modifier.height(10.dp))
+            Box(Modifier.fillMaxWidth().height(6.dp).clip(CircleShape).background(SurfaceElevated)) {
+                Box(Modifier.fillMaxWidth((d.paid / d.amount).toFloat().coerceIn(0f, 1f)).fillMaxHeight().clip(CircleShape).background(IncomeNeon))
+            }
+        }
+    }
+}
+
+@Composable
+fun DebtSheet(
+    editing: Debt?, shops: List<String>, onDismiss: () -> Unit,
+    onSave: (Debt) -> Unit, onDelete: (Debt) -> Unit
+) {
+    var shop by remember { mutableStateOf(editing?.shop ?: "") }
+    var amtStr by remember { mutableStateOf(editing?.let { trimAmount(it.amount) } ?: "") }
+    var reason by remember { mutableStateOf(editing?.reason ?: "") }
+    var ts by remember { mutableStateOf(editing?.timestamp ?: System.currentTimeMillis()) }
+    var dueTs by remember { mutableStateOf(editing?.dueTs ?: 0L) }
+    var payments by remember { mutableStateOf(editing?.payments ?: emptyList()) }
+    var payStr by remember { mutableStateOf("") }
+    var attempted by remember { mutableStateOf(false) }
+    var showDate by remember { mutableStateOf(false) }
+    var showDue by remember { mutableStateOf(false) }
+
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val close: () -> Unit = { scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() } }
+
+    val today = dayStart(System.currentTimeMillis())
+    val amount = amtStr.toDoubleOrNull()
+    val valid = shop.isNotBlank() && amount != null && amount > 0.0
+    val badShop = attempted && shop.isBlank()
+    val badAmount = attempted && (amount == null || amount <= 0.0)
+    val paid = payments.sumOf { it.amount }
+    val remaining = ((amount ?: 0.0) - paid).coerceAtLeast(0.0)
+
+    fun build(p: List<DebtPayment>) = Debt(
+        id = editing?.id ?: UUID.randomUUID().toString(), shop = shop.trim(), amount = amount ?: 0.0,
+        reason = reason.trim(), timestamp = ts, dueTs = dueTs, payments = p
+    )
+
+    val addPayment: (Double) -> Unit = { a ->
+        if (!valid) attempted = true
+        else {
+            val pay = minOf(a, remaining)
+            if (pay > 0.0) {
+                val np = payments + DebtPayment(pay, System.currentTimeMillis())
+                payments = np
+                payStr = ""
+                onSave(build(np))
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss, sheetState = sheetState,
+        containerColor = SurfaceDark, scrimColor = Color.Black.copy(0.6f)
+    ) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(if (editing == null) "New debt" else "Debt details", fontSize = 22.sp, fontWeight = FontWeight.Black, color = TextPrimary)
+                if (editing != null) {
+                    Box(
+                        Modifier.pressable { onDelete(editing); close() }.clip(RoundedCornerShape(12.dp))
+                            .background(ExpenseNeon.copy(0.15f)).padding(12.dp, 8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Delete, null, tint = ExpenseNeon, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Delete", color = ExpenseNeon, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = shop, onValueChange = { if (it.length <= 40) shop = it },
+                label = { Text("Shop / person") }, singleLine = true, isError = badShop,
+                supportingText = if (badShop) ({ Text("Enter where you took it from") }) else null,
+                modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), colors = fieldColors()
+            )
+            val suggestions = shops.filter {
+                val a = it.lowercase()
+                val b = shop.trim().lowercase()
+                a != b && a.contains(b)
+            }.take(8)
+            if (suggestions.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(suggestions, key = { it }) { s ->
+                        Row(
+                            Modifier.pressable { shop = s }.clip(RoundedCornerShape(14.dp)).background(SurfaceElevated)
+                                .border(1.dp, BorderSubtle, RoundedCornerShape(14.dp)).padding(12.dp, 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.Storefront, null, tint = Amber, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(s, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = amtStr,
+                onValueChange = { s -> val c = s.replace(',', '.'); if (amountRegex.matches(c)) amtStr = c },
+                label = { Text("Amount owed") },
+                prefix = { Text("₹ ", color = TextMuted, fontSize = 24.sp, fontWeight = FontWeight.Bold) },
+                textStyle = TextStyle(fontSize = 26.sp, fontWeight = FontWeight.Black, color = TextPrimary),
+                isError = badAmount,
+                supportingText = if (badAmount) ({ Text("Enter an amount greater than 0") }) else null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                singleLine = true, modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp), colors = fieldColors()
+            )
+            OutlinedTextField(
+                value = reason, onValueChange = { if (it.length <= 80) reason = it },
+                label = { Text("What was it for?") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), colors = fieldColors()
+            )
+
+            Text("Taken on", color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            DateChip(Icons.Rounded.CalendarToday, dayLabel(dayStart(ts), today), Modifier.fillMaxWidth()) { showDate = true }
+
+            Text("Pay by (optional)", color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                DateChip(Icons.Rounded.Event, if (dueTs > 0L) dayLabel(dueTs, today) else "No due date", Modifier.weight(1f)) { showDue = true }
+                if (dueTs > 0L) {
+                    Box(
+                        Modifier.pressable { dueTs = 0L }.clip(RoundedCornerShape(16.dp))
+                            .background(ExpenseNeon.copy(0.15f)).padding(14.dp, 15.dp)
+                    ) { Text("Clear", color = ExpenseNeon, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+                }
+            }
+
+            if (editing != null) {
+                GlassCard(Modifier.fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column {
+                            Text("Paid back", color = TextMuted, fontSize = 12.sp)
+                            Text(formatAmount(paid), color = IncomeNeon, fontSize = 18.sp, fontWeight = FontWeight.Black)
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text("Remaining", color = TextMuted, fontSize = 12.sp)
+                            Text(formatAmount(remaining), color = if (remaining <= 0.005) IncomeNeon else Amber, fontSize = 18.sp, fontWeight = FontWeight.Black)
+                        }
+                    }
+                    if (payments.isNotEmpty()) {
+                        Spacer(Modifier.height(12.dp))
+                        payments.sortedByDescending { it.timestamp }.forEach { p ->
+                            Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(dateTimeFmt.format(Date(p.timestamp)), color = TextMuted, fontSize = 12.sp)
+                                Text("+" + formatAmount(p.amount), color = IncomeNeon, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    if (remaining > 0.005) {
+                        OutlinedTextField(
+                            value = payStr,
+                            onValueChange = { s -> val c = s.replace(',', '.'); if (amountRegex.matches(c)) payStr = c },
+                            label = { Text("Payment amount") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true, modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp), colors = fieldColors()
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                Modifier.weight(1f).pressable { addPayment(payStr.toDoubleOrNull() ?: 0.0) }
+                                    .clip(RoundedCornerShape(14.dp)).background(AccentNeon.copy(0.2f)).padding(vertical = 13.dp),
+                                contentAlignment = Alignment.Center
+                            ) { Text("Add payment", color = AccentNeon, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+                            Box(
+                                Modifier.weight(1f).pressable { addPayment(remaining) }
+                                    .clip(RoundedCornerShape(14.dp)).background(IncomeNeon.copy(0.2f)).padding(vertical = 13.dp),
+                                contentAlignment = Alignment.Center
+                            ) { Text("Paid in full", color = IncomeNeon, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+                        }
+                    } else {
+                        Text("Fully paid ✓", color = IncomeNeon, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            Box(
+                Modifier.fillMaxWidth().height(56.dp)
+                    .pressable { if (!valid) attempted = true else { onSave(build(payments)); close() } }
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Brush.horizontalGradient(listOf(Amber, Color(0xFFE11D48)))),
+                contentAlignment = Alignment.Center
+            ) { Text(if (editing == null) "Save debt" else "Update debt", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+        }
+    }
+
+    if (showDate) {
+        val st = rememberDatePickerState(initialSelectedDateMillis = localToUtcDay(ts))
+        DatePickerDialog(
+            onDismissRequest = { showDate = false },
+            confirmButton = {
+                TextButton(onClick = { st.selectedDateMillis?.let { ts = mergeDate(ts, it) }; showDate = false }) {
+                    Text("OK", color = AccentNeon, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = { TextButton(onClick = { showDate = false }) { Text("Cancel", color = TextMuted) } }
+        ) { DatePicker(state = st) }
+    }
+    if (showDue) {
+        val st = rememberDatePickerState(initialSelectedDateMillis = localToUtcDay(if (dueTs > 0L) dueTs else System.currentTimeMillis()))
+        DatePickerDialog(
+            onDismissRequest = { showDue = false },
+            confirmButton = {
+                TextButton(onClick = { st.selectedDateMillis?.let { dueTs = dayStart(mergeDate(System.currentTimeMillis(), it)) }; showDue = false }) {
+                    Text("OK", color = AccentNeon, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = { TextButton(onClick = { showDue = false }) { Text("Cancel", color = TextMuted) } }
+        ) { DatePicker(state = st) }
     }
 }
