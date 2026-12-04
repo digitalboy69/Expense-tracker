@@ -8,11 +8,11 @@ android {
     namespace = "com.spendflow.app"
     compileSdk = 35
     defaultConfig {
-        applicationId = "com.spendflow.app"
+        applicationId = "com.expensetracker69.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "3.1.0"
+        versionCode = 5
+        versionName = "3.1.1"
     }
     buildTypes {
         release {

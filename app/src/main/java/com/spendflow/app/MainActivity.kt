@@ -1950,49 +1950,87 @@ fun DebtHero(owed: Double, count: Int, shops: Int, overdue: Int) {
     }
 }
 
+class ShopGroup(val name: String, val items: List<Debt>, val total: Double)
+
+fun groupDebts(list: List<Debt>, value: (Debt) -> Double): List<ShopGroup> =
+    list.groupBy { it.shop.trim().lowercase() }
+        .map { (_, l) ->
+            val sorted = l.sortedByDescending { it.timestamp }
+            ShopGroup(sorted.first().shop.trim(), sorted, l.sumOf(value))
+        }
+        .sortedByDescending { it.items.first().timestamp }
+
+@Composable
+fun ShopGroupRow(g: ShopGroup, now: Long, settled: Boolean, expanded: Boolean, onToggle: () -> Unit, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(22.dp)
+    val late = !settled && g.items.any { it.isOverdue(now) }
+    val tint = if (settled) IncomeNeon else if (late) ExpenseNeon else Amber
+    val n = g.items.size
+    val sub = n.toString() + (if (n == 1) " entry" else " entries") + (if (late) " • Overdue" else "")
+    Row(
+        modifier.fillMaxWidth().pressable(onToggle).clip(shape)
+            .background(Brush.horizontalGradient(listOf(tint.copy(0.12f), SurfaceDark, SurfaceDark)))
+            .glassBorder(shape, 0.10f).padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.size(46.dp).clip(RoundedCornerShape(15.dp))
+                .background(Brush.linearGradient(listOf(tint.copy(0.34f), tint.copy(0.12f)))),
+            contentAlignment = Alignment.Center
+        ) { Icon(if (settled) Icons.Rounded.CheckCircle else Icons.Rounded.Storefront, null, tint = tint) }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(g.name, color = if (settled) TextMuted else TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(2.dp))
+            Text(sub, color = if (late) ExpenseNeon else TextMuted, fontSize = 11.sp, maxLines = 1)
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(formatAmount(g.total), color = if (settled) TextMuted else TextPrimary, fontWeight = FontWeight.Black, fontSize = 16.sp, maxLines = 1)
+        Spacer(Modifier.width(4.dp))
+        Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, tint = TextMuted)
+    }
+}
+
 @Composable
 fun DebtsScreen(debts: List<Debt>, state: LazyListState, onOpen: (Debt) -> Unit) {
     val now = System.currentTimeMillis()
-    val pending = remember(debts) { debts.filter { !it.settled }.sortedBy { it.timestamp } }
-    val cleared = remember(debts) { debts.filter { it.settled }.sortedByDescending { it.timestamp } }
+    val pending = remember(debts) { debts.filter { !it.settled } }
+    val cleared = remember(debts) { debts.filter { it.settled } }
     val owed = remember(pending) { pending.sumOf { it.remaining } }
-    val byShop = remember(pending) {
-        pending.groupBy { it.shop.trim().lowercase() }
-            .map { (_, l) -> Pair(l.first().shop.trim(), l.sumOf { it.remaining }) }
-            .sortedByDescending { it.second }
-    }
+    val pendingGroups = remember(pending) { groupDebts(pending) { it.remaining } }
+    val clearedGroups = remember(cleared) { groupDebts(cleared) { it.amount } }
     val overdueCount = pending.count { it.isOverdue(now) }
+    var expanded by remember { mutableStateOf(setOf<String>()) }
+    val toggle: (String) -> Unit = { k -> expanded = if (k in expanded) expanded - k else expanded + k }
 
     LazyColumn(
         state = state, modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(20.dp, 4.dp, 20.dp, 150.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item(key = "debt_hero") { DebtHero(owed, pending.size, byShop.size, overdueCount) }
+        item(key = "debt_hero") { DebtHero(owed, pending.size, pendingGroups.size, overdueCount) }
         if (debts.isEmpty()) {
             item(key = "debt_empty") { EmptyState("No debts", "Tap + when you take something on credit") }
         } else {
-            if (byShop.isNotEmpty()) {
-                item(key = "debt_shops_title") { SectionTitle("By shop", byShop.size.toString() + " shops") }
-                item(key = "debt_shops") {
-                    GlassCard(Modifier.fillMaxWidth()) {
-                        byShop.forEachIndexed { i, s ->
-                            if (i > 0) Spacer(Modifier.height(10.dp))
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text(s.first, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                Text(formatAmount(s.second), color = Amber, fontSize = 14.sp, fontWeight = FontWeight.Black)
-                            }
-                        }
+            if (pendingGroups.isNotEmpty()) {
+                item(key = "debt_pending_title") { SectionTitle("Pending", pendingGroups.size.toString() + (if (pendingGroups.size == 1) " shop" else " shops") + " • newest first") }
+                pendingGroups.forEach { g ->
+                    val k = "p:" + g.name.lowercase()
+                    item(key = "dg_" + k) { ShopGroupRow(g, now, false, k in expanded, { toggle(k) }, Modifier.animateItem()) }
+                    if (k in expanded) {
+                        items(g.items, key = { "debt_" + it.id }) { DebtRow(it, now, onOpen, Modifier.animateItem()) }
                     }
                 }
             }
-            if (pending.isNotEmpty()) {
-                item(key = "debt_pending_title") { SectionTitle("Pending", "oldest first") }
-                items(pending, key = { "debt_" + it.id }) { DebtRow(it, now, onOpen, Modifier.animateItem()) }
-            }
-            if (cleared.isNotEmpty()) {
-                item(key = "debt_cleared_title") { SectionTitle("Paid back", cleared.size.toString() + " cleared") }
-                items(cleared, key = { "debt_" + it.id }) { DebtRow(it, now, onOpen, Modifier.animateItem()) }
+            if (clearedGroups.isNotEmpty()) {
+                item(key = "debt_cleared_title") { SectionTitle("Paid back", clearedGroups.size.toString() + (if (clearedGroups.size == 1) " shop" else " shops") + " • newest first") }
+                clearedGroups.forEach { g ->
+                    val k = "c:" + g.name.lowercase()
+                    item(key = "dg_" + k) { ShopGroupRow(g, now, true, k in expanded, { toggle(k) }, Modifier.animateItem()) }
+                    if (k in expanded) {
+                        items(g.items, key = { "debt_" + it.id }) { DebtRow(it, now, onOpen, Modifier.animateItem()) }
+                    }
+                }
             }
         }
     }
