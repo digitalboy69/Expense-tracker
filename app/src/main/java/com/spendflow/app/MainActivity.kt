@@ -5,11 +5,14 @@ package com.spendflow.app
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
@@ -143,7 +146,8 @@ data class ExpenseTx(
     val amount: Double,
     val type: TxType,
     val categoryId: String,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val payMode: PayMode? = null
 )
 
 data class DebtPayment(val amount: Double, val timestamp: Long)
@@ -200,6 +204,9 @@ class SpendViewModel : ViewModel() {
     private val _guideSeen = MutableStateFlow<Boolean?>(null)
     val guideSeen: StateFlow<Boolean?> = _guideSeen.asStateFlow()
 
+    private val _privacyMode = MutableStateFlow(false)
+    val privacyMode: StateFlow<Boolean> = _privacyMode.asStateFlow()
+
     fun init(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences("spendflow_v2_db", Context.MODE_PRIVATE)
@@ -213,6 +220,7 @@ class SpendViewModel : ViewModel() {
             val loadedDebts = runCatching { readDebts(p) }.getOrElse { emptyList() }
             _debts.update { cur -> (cur + loadedDebts).distinctBy { it.id }.sortedByDescending { it.timestamp } }
             _guideSeen.value = p.getBoolean("guide_seen", false)
+            _privacyMode.value = p.getBoolean("privacy_mode", false)
             ready.value = true
             if (p.getString("categories", null) == null) persistCategories()
         }
@@ -242,9 +250,12 @@ class SpendViewModel : ViewModel() {
         return (0 until arr.length()).mapNotNull { i ->
             runCatching {
                 val o = arr.getJSONObject(i)
+                val pm = o.optString("payMode", "").takeIf { it.isNotEmpty() }
+                    ?.let { n -> PayMode.entries.firstOrNull { it.name == n } }
                 ExpenseTx(
                     o.getString("id"), o.getString("title"), o.getDouble("amount"),
-                    TxType.valueOf(o.getString("type")), o.getString("categoryId"), o.getLong("timestamp")
+                    TxType.valueOf(o.getString("type")), o.getString("categoryId"),
+                    o.getLong("timestamp"), pm
                 )
             }.getOrNull()
         }
@@ -257,8 +268,10 @@ class SpendViewModel : ViewModel() {
             lock.withLock {
                 val arr = JSONArray()
                 for (t in _transactions.value) {
-                    arr.put(JSONObject().put("id", t.id).put("title", t.title).put("amount", t.amount)
-                        .put("type", t.type.name).put("categoryId", t.categoryId).put("timestamp", t.timestamp))
+                    val obj = JSONObject().put("id", t.id).put("title", t.title).put("amount", t.amount)
+                        .put("type", t.type.name).put("categoryId", t.categoryId).put("timestamp", t.timestamp)
+                    if (t.payMode != null) obj.put("payMode", t.payMode.name)
+                    arr.put(obj)
                 }
                 p.edit().putString("txs", arr.toString()).apply()
             }
@@ -342,6 +355,25 @@ class SpendViewModel : ViewModel() {
         persistCategories()
     }
 
+    fun updateCategory(cat: Category) {
+        _categories.update { list -> list.map { if (it.id == cat.id) cat else it } }
+        persistCategories()
+    }
+
+    fun deleteCategory(id: String): Boolean {
+        val cur = _categories.value
+        if (cur.size <= 1) return false
+        val fallback = cur.first { it.id != id }
+        val touched = _transactions.value.any { it.categoryId == id }
+        if (touched) {
+            _transactions.update { list -> list.map { if (it.categoryId == id) it.copy(categoryId = fallback.id) else it } }
+            persistTx()
+        }
+        _categories.update { it.filterNot { c -> c.id == id } }
+        persistCategories()
+        return true
+    }
+
     fun setBudget(v: Double) {
         _budget.value = v
         prefs?.edit()?.putString("budget", v.toString())?.apply()
@@ -350,6 +382,31 @@ class SpendViewModel : ViewModel() {
     fun markGuideSeen() {
         _guideSeen.value = true
         prefs?.edit()?.putBoolean("guide_seen", true)?.apply()
+    }
+
+    fun setPrivacyMode(enabled: Boolean) {
+        _privacyMode.value = enabled
+        prefs?.edit()?.putBoolean("privacy_mode", enabled)?.apply()
+    }
+
+    fun exportBackupJson(): String =
+        buildFullBackupJson(_categories.value, _transactions.value, _debts.value, _budget.value)
+
+    fun applyRestore(backup: ParsedBackup, replace: Boolean) {
+        if (replace) {
+            _categories.value = backup.categories.ifEmpty { defaultCategories() }
+            _transactions.value = backup.transactions.sortedByDescending { it.timestamp }
+            _debts.value = backup.debts.sortedByDescending { it.timestamp }
+            setBudget(backup.budget)
+        } else {
+            _categories.update { cur -> (cur + backup.categories).distinctBy { it.id } }
+            _transactions.update { cur -> (cur + backup.transactions).distinctBy { it.id }.sortedByDescending { it.timestamp } }
+            _debts.update { cur -> (cur + backup.debts).distinctBy { it.id }.sortedByDescending { it.timestamp } }
+            if (_budget.value <= 0.0 && backup.budget > 0.0) setBudget(backup.budget)
+        }
+        persistCategories()
+        persistTx()
+        persistDebts()
     }
 }
 
@@ -576,7 +633,7 @@ fun exportCsv(context: Context, txs: List<ExpenseTx>, catMap: Map<String, Catego
     }
     val i = Intent(Intent.ACTION_SEND)
     i.type = "text/plain"
-    i.putExtra(Intent.EXTRA_SUBJECT, "SpendFlow export")
+    i.putExtra(Intent.EXTRA_SUBJECT, "Expense Tracker Pro export")
     i.putExtra(Intent.EXTRA_TEXT, sb.toString())
     context.startActivity(Intent.createChooser(i, "Export records"))
 }
@@ -660,6 +717,7 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
     val budget by vm.budget.collectAsState()
     val guideSeen by vm.guideSeen.collectAsState()
     val debts by vm.debts.collectAsState()
+    val privacyMode by vm.privacyMode.collectAsState()
 
     var tab by rememberSaveable { mutableStateOf(0) }
     var filterName by rememberSaveable { mutableStateOf(TimeFilter.MONTH.name) }
@@ -671,13 +729,66 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
     var showDebt by remember { mutableStateOf(false) }
     var editingDebt by remember { mutableStateOf<Debt?>(null) }
 
+    var showCatEditor by remember { mutableStateOf(false) }
+    var editingCat by remember { mutableStateOf<Category?>(null) }
+    var pendingBackup by remember { mutableStateOf<ParsedBackup?>(null) }
+
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var typeFilter by remember { mutableStateOf<TxType?>(null) }
+    var payFilter by remember { mutableStateOf<PayMode?>(null) }
+    var catFilter by remember { mutableStateOf<String?>(null) }
+
     LaunchedEffect(guideSeen) { if (guideSeen == false) showGuide = true }
 
     val homeState = rememberLazyListState()
     val statsState = rememberLazyListState()
     val debtsState = rememberLazyListState()
+    val vaultState = rememberLazyListState()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+
+    val showToast: (String) -> Unit = { msg ->
+        scope.launch {
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showSnackbar(msg, duration = SnackbarDuration.Short)
+        }
+    }
+
+    val saveJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                val ok = runCatching {
+                    val json = vm.exportBackupJson()
+                    context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(json) }
+                        ?: error("Unable to open file")
+                }
+                launch(Dispatchers.Main) {
+                    if (ok.isSuccess) showToast("JSON backup saved successfully")
+                    else showToast("Could not save JSON: " + (ok.exceptionOrNull()?.message ?: "error"))
+                }
+            }
+        }
+    }
+
+    val openJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                val res = runCatching {
+                    val raw = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        ?: error("Unable to read file")
+                    parseFullBackupJson(raw).getOrThrow()
+                }
+                launch(Dispatchers.Main) {
+                    res.onSuccess { pendingBackup = it }
+                        .onFailure { showToast("Invalid backup file: " + (it.message ?: "error")) }
+                }
+            }
+        }
+    }
 
     val catMap = remember(categories) { categories.associateBy { it.id } }
     val filtered = remember(txs, timeFilter) {
@@ -703,51 +814,100 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
             if (r == SnackbarResult.ActionPerformed) vm.upsertDebt(d)
         }
     }
-    androidx.activity.compose.BackHandler(enabled = tab == 2) { tab = 0 }
 
-    Box(Modifier.fillMaxSize().background(BgOLED)) {
-        Aurora()
-        Scaffold(
-            containerColor = Color.Transparent,
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = {
-                SnackbarHost(snackbar, modifier = Modifier.navigationBarsPadding().padding(bottom = 96.dp)) { data ->
-                    Snackbar(
-                        snackbarData = data, shape = RoundedCornerShape(18.dp),
-                        containerColor = SurfaceElevated, contentColor = TextPrimary, actionColor = AccentNeon,
-                        modifier = Modifier.padding(horizontal = 20.dp)
-                    )
-                }
-            }
-        ) { pad ->
-            Box(Modifier.padding(pad).fillMaxSize()) {
-                Column(Modifier.fillMaxSize().statusBarsPadding()) {
-                    Header(tab == 2, debts.count { !it.settled }, { tab = if (tab == 2) 0 else 2 }) { showGuide = true }
-                    if (tab != 2) FilterRow(timeFilter) { filterName = it.name }
-                    Spacer(Modifier.height(14.dp))
-                    AnimatedContent(
-                        targetState = tab, modifier = Modifier.weight(1f),
-                        transitionSpec = {
-                            val dir = if (targetState > initialState) 1 else -1
-                            (fadeIn(tween(260)) + slideInHorizontally(tween(320, easing = FastOutSlowInEasing)) { it / 8 * dir }) togetherWith
-                                (fadeOut(tween(160)) + slideOutHorizontally(tween(320, easing = FastOutSlowInEasing)) { -it / 8 * dir })
-                        },
-                        label = "tab"
-                    ) { t ->
-                        if (t == 0) HomeScreen(filtered, catMap, timeFilter.label, homeState, { editing = it }, deleteWithUndo)
-                        else if (t == 2) DebtsScreen(debts, debtsState) { editingDebt = it; showDebt = true }
-                        else InsightsScreen(
-                            timeFilter, filtered, txs, catMap, budget, statsState,
-                            onEditBudget = { showBudget = true },
-                            onExport = { exportCsv(context, filtered, catMap) }
+    androidx.activity.compose.BackHandler(enabled = tab != 0) { tab = 0 }
+
+    CompositionLocalProvider(LocalPrivacy provides privacyMode) {
+        Box(Modifier.fillMaxSize().background(BgOLED)) {
+            Aurora()
+            Scaffold(
+                containerColor = Color.Transparent,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                snackbarHost = {
+                    SnackbarHost(snackbar, modifier = Modifier.navigationBarsPadding().padding(bottom = 96.dp)) { data ->
+                        Snackbar(
+                            snackbarData = data, shape = RoundedCornerShape(18.dp),
+                            containerColor = SurfaceElevated, contentColor = TextPrimary, actionColor = AccentNeon,
+                            modifier = Modifier.padding(horizontal = 20.dp)
                         )
                     }
                 }
-                FloatingNav(
-                    tab, { tab = it },
-                    { if (tab == 2) { editingDebt = null; showDebt = true } else { editing = null; showAdd = true } },
-                    Modifier.align(Alignment.BottomCenter)
-                )
+            ) { pad ->
+                Box(Modifier.padding(pad).fillMaxSize()) {
+                    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+                        Header(
+                            privacyMode = privacyMode,
+                            onTogglePrivacy = { vm.setPrivacyMode(!privacyMode) },
+                            onGuide = { showGuide = true }
+                        )
+                        if (tab == 0 || tab == 1) FilterRow(timeFilter) { filterName = it.name }
+                        Spacer(Modifier.height(12.dp))
+                        AnimatedContent(
+                            targetState = tab, modifier = Modifier.weight(1f),
+                            transitionSpec = {
+                                val dir = if (targetState > initialState) 1 else -1
+                                (fadeIn(tween(240)) + slideInHorizontally(tween(300, easing = FastOutSlowInEasing)) { it / 9 * dir }) togetherWith
+                                    (fadeOut(tween(150)) + slideOutHorizontally(tween(300, easing = FastOutSlowInEasing)) { -it / 9 * dir })
+                            },
+                            label = "tab"
+                        ) { t ->
+                            when (t) {
+                                0 -> HomeScreen(
+                                    txs = filtered,
+                                    categories = categories,
+                                    catMap = catMap,
+                                    period = timeFilter.label,
+                                    state = homeState,
+                                    searchQuery = searchQuery,
+                                    onSearchQuery = { searchQuery = it },
+                                    typeFilter = typeFilter,
+                                    onTypeFilter = { typeFilter = it },
+                                    payFilter = payFilter,
+                                    onPayFilter = { payFilter = it },
+                                    catFilter = catFilter,
+                                    onCatFilter = { catFilter = it },
+                                    onClearFilters = { searchQuery = ""; typeFilter = null; payFilter = null; catFilter = null },
+                                    onEdit = { editing = it },
+                                    onDelete = deleteWithUndo
+                                )
+                                1 -> InsightsScreen(
+                                    timeFilter, filtered, txs, catMap, budget, statsState,
+                                    onEditBudget = { showBudget = true },
+                                    onExport = { exportCsv(context, filtered, catMap) }
+                                )
+                                2 -> DebtsScreen(debts, debtsState) { editingDebt = it; showDebt = true }
+                                else -> VaultScreen(
+                                    txCount = txs.size,
+                                    debtCount = debts.size,
+                                    categories = categories,
+                                    txs = txs,
+                                    budget = budget,
+                                    privacyMode = privacyMode,
+                                    state = vaultState,
+                                    onTogglePrivacy = vm::setPrivacyMode,
+                                    onSaveJsonFile = { saveJsonLauncher.launch(defaultBackupFilename()) },
+                                    onRestoreJsonFile = { openJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                                    onShareJson = { shareJsonBackup(context, vm.exportBackupJson()) },
+                                    onExportCsv = { exportCsv(context, txs, catMap) },
+                                    onEditBudget = { showBudget = true },
+                                    onAddCategory = { editingCat = null; showCatEditor = true },
+                                    onEditCategory = { editingCat = it; showCatEditor = true },
+                                    onOpenGuide = { showGuide = true }
+                                )
+                            }
+                        }
+                    }
+                    FloatingNav4(
+                        selected = tab,
+                        pendingDebts = debts.count { !it.settled },
+                        onSelect = { tab = it },
+                        onAdd = {
+                            if (tab == 2) { editingDebt = null; showDebt = true }
+                            else { editing = null; showAdd = true }
+                        },
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                    )
+                }
             }
         }
     }
@@ -768,6 +928,41 @@ fun SpendFlowApp(vm: SpendViewModel = viewModel()) {
             onSave = vm::upsertDebt, onDelete = deleteDebtWithUndo
         )
     }
+    if (showCatEditor) {
+        val target = editingCat
+        EditCategorySheet(
+            editing = target,
+            canDelete = categories.size > 1,
+            usageCount = if (target != null) txs.count { it.categoryId == target.id } else 0,
+            onDismiss = { showCatEditor = false; editingCat = null },
+            onSave = { c ->
+                if (target == null) { vm.addCategory(c); showToast("Category created") }
+                else { vm.updateCategory(c); showToast("Category updated") }
+            },
+            onDelete = { c ->
+                if (vm.deleteCategory(c.id)) {
+                    if (catFilter == c.id) catFilter = null
+                    showToast("Category deleted")
+                }
+            }
+        )
+    }
+    pendingBackup?.let { b ->
+        RestoreConfirmDialog(
+            backup = b,
+            onDismiss = { pendingBackup = null },
+            onMerge = {
+                vm.applyRestore(b, replace = false)
+                pendingBackup = null
+                showToast("Backup merged successfully")
+            },
+            onReplace = {
+                vm.applyRestore(b, replace = true)
+                pendingBackup = null
+                showToast("Backup restored successfully")
+            }
+        )
+    }
     if (showGuide) GuideSheet { showGuide = false; vm.markGuideSeen() }
 }
 
@@ -783,7 +978,7 @@ fun GlassIconButton(icon: ImageVector, desc: String, onClick: () -> Unit) {
 }
 
 @Composable
-fun Header(debtsActive: Boolean, debtCount: Int, onDebts: () -> Unit, onGuide: () -> Unit) {
+fun Header(privacyMode: Boolean, onTogglePrivacy: () -> Unit, onGuide: () -> Unit) {
     val greeting = remember {
         when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) {
             in 5..11 -> "Good morning"
@@ -793,15 +988,32 @@ fun Header(debtsActive: Boolean, debtCount: Int, onDebts: () -> Unit, onGuide: (
         }
     }
     Row(
-        Modifier.fillMaxWidth().padding(24.dp, 14.dp, 24.dp, 14.dp),
+        Modifier.fillMaxWidth().padding(22.dp, 12.dp, 22.dp, 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
     ) {
-        Column {
+        Column(Modifier.weight(1f)) {
             Text(greeting, color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-            Text("SpendFlow", color = TextPrimary, fontSize = 28.sp, fontWeight = FontWeight.Black)
+            Text(
+                "Expense Tracker Pro",
+                color = TextPrimary, fontSize = 23.sp, fontWeight = FontWeight.Black,
+                maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
         }
+        Spacer(Modifier.width(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            DebtsButton(debtsActive, debtCount, onDebts)
+            Box(
+                Modifier.size(44.dp).pressable(onTogglePrivacy).clip(CircleShape)
+                    .background(if (privacyMode) AccentNeon.copy(0.28f) else SurfaceDark)
+                    .glassBorder(CircleShape, if (privacyMode) 0.35f else 0.16f),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    if (privacyMode) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                    "Privacy mode",
+                    tint = if (privacyMode) Color.White else TextPrimary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
             GlassIconButton(Icons.Rounded.Info, "Guide", onGuide)
         }
     }
@@ -829,12 +1041,45 @@ fun FilterRow(selected: TimeFilter, onSelect: (TimeFilter) -> Unit) {
 // ==========================================================
 @Composable
 fun HomeScreen(
-    txs: List<ExpenseTx>, catMap: Map<String, Category>, period: String, state: LazyListState,
-    onEdit: (ExpenseTx) -> Unit, onDelete: (ExpenseTx) -> Unit
+    txs: List<ExpenseTx>,
+    categories: List<Category>,
+    catMap: Map<String, Category>,
+    period: String,
+    state: LazyListState,
+    searchQuery: String,
+    onSearchQuery: (String) -> Unit,
+    typeFilter: TxType?,
+    onTypeFilter: (TxType?) -> Unit,
+    payFilter: PayMode?,
+    onPayFilter: (PayMode?) -> Unit,
+    catFilter: String?,
+    onCatFilter: (String?) -> Unit,
+    onClearFilters: () -> Unit,
+    onEdit: (ExpenseTx) -> Unit,
+    onDelete: (ExpenseTx) -> Unit
 ) {
+    val hide = LocalPrivacy.current
     val income = remember(txs) { txs.filter { it.type == TxType.INCOME }.sumOf { it.amount } }
     val expense = remember(txs) { txs.filter { it.type == TxType.EXPENSE }.sumOf { it.amount } }
-    val entries = remember(txs) { buildEntries(txs) }
+    val isFiltering = searchQuery.isNotBlank() || typeFilter != null || payFilter != null || catFilter != null
+
+    val shownTxs = remember(txs, searchQuery, typeFilter, payFilter, catFilter, catMap) {
+        val q = searchQuery.trim().lowercase()
+        txs.filter { tx ->
+            (typeFilter == null || tx.type == typeFilter) &&
+                (payFilter == null || tx.payMode == payFilter) &&
+                (catFilter == null || tx.categoryId == catFilter) &&
+                (q.isEmpty() ||
+                    tx.title.lowercase().contains(q) ||
+                    (catMap[tx.categoryId]?.name?.lowercase()?.contains(q) == true) ||
+                    (tx.payMode?.label?.lowercase()?.contains(q) == true) ||
+                    trimAmount(tx.amount).contains(q))
+        }
+    }
+    val entries = remember(shownTxs) { buildEntries(shownTxs) }
+    val filteredNet = remember(shownTxs) {
+        shownTxs.sumOf { if (it.type == TxType.INCOME) it.amount else -it.amount }
+    }
 
     LazyColumn(
         state = state, modifier = Modifier.fillMaxSize(),
@@ -842,20 +1087,39 @@ fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item(key = "hero") { HeroCard(income - expense, income, expense, period) }
+        item(key = "search_bar") {
+            SearchFilterBar(
+                query = searchQuery, onQuery = onSearchQuery,
+                typeFilter = typeFilter, onType = onTypeFilter,
+                payFilter = payFilter, onPay = onPayFilter,
+                catFilter = catFilter, onCat = onCatFilter,
+                categories = categories, onClearAll = onClearFilters
+            )
+        }
         item(key = "title") {
             Row(
-                Modifier.fillMaxWidth().padding(top = 14.dp, start = 4.dp, end = 4.dp),
+                Modifier.fillMaxWidth().padding(top = 6.dp, start = 4.dp, end = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("Activity", color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                Text(txs.size.toString() + " records", color = TextMuted, fontSize = 12.sp)
+                if (isFiltering) {
+                    Text(
+                        shownTxs.size.toString() + " matches • " + fmtSignedAmt(filteredNet, hide, forcePlus = true),
+                        color = AccentNeon, fontSize = 12.sp, fontWeight = FontWeight.SemiBold
+                    )
+                } else {
+                    Text(txs.size.toString() + " records", color = TextMuted, fontSize = 12.sp)
+                }
             }
         }
         if (entries.isEmpty()) {
-            item(key = "empty") { EmptyState("Nothing here yet", "Tap + to add your first record") }
+            item(key = "empty") {
+                if (isFiltering) EmptyState("No matching records", "Try adjusting your search or filters")
+                else EmptyState("Nothing here yet", "Tap + to add your first record")
+            }
         } else {
             itemsIndexed(entries, key = { _, e -> e.key }, contentType = { _, e -> if (e is DayHeader) 0 else 1 }) { index, entry ->
-                val enter = if (index < 9) Modifier.entrance(index * 40) else Modifier
+                val enter = if (index < 9) Modifier.entrance(index * 35) else Modifier
                 when (entry) {
                     is DayHeader -> DayHeaderRow(entry, Modifier.animateItem().then(enter))
                     is TxEntry -> TxRow(entry.tx, catMap[entry.tx.categoryId], onEdit, onDelete, Modifier.animateItem().then(enter))
@@ -867,9 +1131,10 @@ fun HomeScreen(
 
 @Composable
 fun AnimatedAmount(value: Double, fontSize: TextUnit, color: Color) {
+    val hide = LocalPrivacy.current
     val shown by animateFloatAsState(value.toFloat(), tween(700, easing = FastOutSlowInEasing), label = "amt")
     val text = if (abs(shown - value.toFloat()) < 0.5f) value else shown.toDouble()
-    Text(formatAmount(text), color = color, fontSize = fontSize, fontWeight = FontWeight.Black, maxLines = 1)
+    Text(fmtAmt(text, hide), color = color, fontSize = fontSize, fontWeight = FontWeight.Black, maxLines = 1)
 }
 
 @Composable
@@ -913,6 +1178,7 @@ fun HeroCard(balance: Double, income: Double, expense: Double, period: String) {
 
 @Composable
 fun PillCard(modifier: Modifier, label: String, amt: Double, color: Color, icon: ImageVector) {
+    val hide = LocalPrivacy.current
     Row(
         modifier.clip(RoundedCornerShape(20.dp)).background(Color.Black.copy(0.22f)).padding(12.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -923,24 +1189,26 @@ fun PillCard(modifier: Modifier, label: String, amt: Double, color: Color, icon:
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f, fill = false)) {
             Text(label, color = Color.White.copy(0.65f), fontSize = 11.sp)
-            Text(formatAmount(amt), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(fmtAmt(amt, hide), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
 @Composable
 fun DayHeaderRow(h: DayHeader, modifier: Modifier = Modifier) {
+    val hide = LocalPrivacy.current
     Row(
         modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
     ) {
         Text(h.label.uppercase(), color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-        Text((if (h.net > 0) "+" else "") + formatAmount(h.net), color = if (h.net > 0) IncomeNeon else TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Text(fmtSignedAmt(h.net, hide, forcePlus = true), color = if (h.net > 0) IncomeNeon else TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
 @Composable
 fun TxRow(tx: ExpenseTx, cat: Category?, onEdit: (ExpenseTx) -> Unit, onDelete: (ExpenseTx) -> Unit, modifier: Modifier = Modifier) {
+    val hide = LocalPrivacy.current
     val haptic = LocalHapticFeedback.current
     val curTx by rememberUpdatedState(tx)
     val curDelete by rememberUpdatedState(onDelete)
@@ -983,11 +1251,19 @@ fun TxRow(tx: ExpenseTx, cat: Category?, onEdit: (ExpenseTx) -> Unit, onDelete: 
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Text(tx.title, color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.height(2.dp))
-                Text((cat?.name ?: "Unknown") + " • " + whenText, color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(3.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        (cat?.name ?: "Unknown") + " • " + whenText,
+                        color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    tx.payMode?.let { PayModeBadge(it) }
+                }
             }
+            Spacer(Modifier.width(8.dp))
             Text(
-                (if (tx.type == TxType.INCOME) "+" else "-") + formatAmount(tx.amount),
+                (if (tx.type == TxType.INCOME) "+" else "-") + fmtAmt(tx.amount, hide),
                 color = if (tx.type == TxType.INCOME) IncomeNeon else TextPrimary,
                 fontWeight = FontWeight.Black, fontSize = 15.sp, maxLines = 1
             )
@@ -1041,17 +1317,18 @@ fun InsightsScreen(
         val e = periodEnd(TimeFilter.MONTH, s)
         allTxs.filter { it.type == TxType.EXPENSE && it.timestamp >= s && it.timestamp < e }.sumOf { it.amount }
     }
-    val tiles = remember(ins) {
+    val hide = LocalPrivacy.current
+    val tiles = remember(ins, hide) {
         val top = ins.slices.firstOrNull()
         listOf(
-            Tile(Icons.Rounded.Bolt, "Avg / day", formatAmount(ins.avgPerDay), "this period", Amber),
-            if (ins.projection != null) Tile(Icons.Rounded.ShowChart, "Projected", formatAmount(ins.projection), "at this pace", Sky)
+            Tile(Icons.Rounded.Bolt, "Avg / day", fmtAmt(ins.avgPerDay, hide), "this period", Amber),
+            if (ins.projection != null) Tile(Icons.Rounded.ShowChart, "Projected", fmtAmt(ins.projection, hide), "at this pace", Sky)
             else Tile(Icons.Rounded.Today, "Active days", ins.activeDays.toString(), "with spending", Sky),
             Tile(Icons.Rounded.Category, "Top category", top?.cat?.name ?: "—",
                 if (top != null && ins.total > 0) (top.amount / ins.total * 100).roundToInt().toString() + "% of spend" else "no data",
                 top?.cat?.let { decodeColor(it.color) } ?: AccentNeon),
             Tile(Icons.Rounded.CalendarToday, "Busiest day", ins.busiestDay, "most spending", AccentPurple),
-            Tile(Icons.Rounded.Flag, "Biggest spend", formatAmount(ins.biggest?.amount ?: 0.0), ins.biggest?.title ?: "—", ExpenseNeon),
+            Tile(Icons.Rounded.Flag, "Biggest spend", fmtAmt(ins.biggest?.amount ?: 0.0, hide), ins.biggest?.title ?: "—", ExpenseNeon),
             Tile(Icons.Rounded.Savings, "Savings rate",
                 if (ins.income > 0) ((ins.income - ins.total) / ins.income * 100).roundToInt().toString() + "%" else "—",
                 "of income kept", IncomeNeon)
@@ -1139,9 +1416,10 @@ fun OverviewCard(label: String, total: Double, income: Double, prev: Double?) {
                 }
             }
         }
+        val hide = LocalPrivacy.current
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            MiniStat(Modifier.weight(1f), "Income", formatAmount(income), IncomeNeon)
-            MiniStat(Modifier.weight(1f), "Net", formatAmount(income - total), if (income - total >= 0) IncomeNeon else ExpenseNeon)
+            MiniStat(Modifier.weight(1f), "Income", fmtAmt(income, hide), IncomeNeon)
+            MiniStat(Modifier.weight(1f), "Net", fmtAmt(income - total, hide), if (income - total >= 0) IncomeNeon else ExpenseNeon)
         }
     }
 }
@@ -1176,12 +1454,13 @@ fun TrendCard(buckets: List<Bucket>) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Column {
                 Text("Spending trend", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                val hide = LocalPrivacy.current
                 Text(
-                    if (sel in 0 until n) buckets[sel].label + " • " + formatAmount(buckets[sel].amount) else "Tap or drag to explore",
+                    if (sel in 0 until n) buckets[sel].label + " • " + fmtAmt(buckets[sel].amount, hide) else "Tap or drag to explore",
                     color = if (sel >= 0) AccentNeon else TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold
                 )
             }
-            Text(formatAmount(total), color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(fmtAmt(total, LocalPrivacy.current), color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         }
         Spacer(Modifier.height(12.dp))
         Canvas(
@@ -1264,9 +1543,10 @@ fun BudgetCard(spent: Double, budget: Double, onEdit: () -> Unit) {
             val c = Calendar.getInstance()
             val daysLeft = c.getActualMaximum(Calendar.DAY_OF_MONTH) - c.get(Calendar.DAY_OF_MONTH) + 1
             val remaining = budget - spent
+            val hide = LocalPrivacy.current
             Row(verticalAlignment = Alignment.Bottom) {
-                Text(formatAmount(spent), color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.Black)
-                Text("  of " + formatAmount(budget), color = TextMuted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 3.dp))
+                Text(fmtAmt(spent, hide), color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.Black)
+                Text("  of " + fmtAmt(budget, hide), color = TextMuted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 3.dp))
             }
             Spacer(Modifier.height(10.dp))
             Box(Modifier.fillMaxWidth().height(10.dp).clip(CircleShape).background(SurfaceElevated)) {
@@ -1277,8 +1557,8 @@ fun BudgetCard(spent: Double, budget: Double, onEdit: () -> Unit) {
             }
             Spacer(Modifier.height(10.dp))
             Text(
-                if (remaining >= 0) formatAmount(remaining) + " left • safe to spend " + formatAmount(remaining / daysLeft) + " / day"
-                else "Over budget by " + formatAmount(-remaining),
+                if (remaining >= 0) fmtAmt(remaining, hide) + " left • safe to spend " + fmtAmt(remaining / daysLeft, hide) + " / day"
+                else "Over budget by " + fmtAmt(-remaining, hide),
                 color = col, fontSize = 12.sp, fontWeight = FontWeight.SemiBold
             )
         }
@@ -1356,12 +1636,13 @@ fun CategoryRow(slice: CatSlice, total: Double) {
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(slice.cat?.name ?: "Unknown", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                val hide = LocalPrivacy.current
                 Text(
-                    (pct * 100).roundToInt().toString() + "% • " + slice.count.toString() + " records • avg " + formatAmount(slice.amount / slice.count),
+                    (pct * 100).roundToInt().toString() + "% • " + slice.count.toString() + " records • avg " + fmtAmt(slice.amount / slice.count, hide),
                     color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
             }
-            Text(formatAmount(slice.amount), color = TextPrimary, fontWeight = FontWeight.Black, fontSize = 15.sp)
+            Text(fmtAmt(slice.amount, LocalPrivacy.current), color = TextPrimary, fontWeight = FontWeight.Black, fontSize = 15.sp)
         }
         Spacer(Modifier.height(12.dp))
         Box(Modifier.fillMaxWidth().height(6.dp).clip(CircleShape).background(SurfaceElevated)) {
@@ -1611,6 +1892,7 @@ fun AddTxSheet(
     var amtStr by remember { mutableStateOf(editing?.let { trimAmount(it.amount) } ?: "") }
     var title by remember { mutableStateOf(editing?.title ?: "") }
     var catId by remember { mutableStateOf(editing?.categoryId ?: "") }
+    var payMode by remember { mutableStateOf(editing?.payMode ?: PayMode.UPI) }
     var ts by remember { mutableStateOf(editing?.timestamp ?: System.currentTimeMillis()) }
     var attempted by remember { mutableStateOf(false) }
     var showCatSheet by remember { mutableStateOf(false) }
@@ -1632,7 +1914,8 @@ fun AddTxSheet(
                 ExpenseTx(
                     id = editing?.id ?: UUID.randomUUID().toString(),
                     title = title.trim().ifBlank { effectiveCat.name },
-                    amount = amount, type = type, categoryId = effectiveCat.id, timestamp = ts
+                    amount = amount, type = type, categoryId = effectiveCat.id, timestamp = ts,
+                    payMode = payMode
                 )
             )
             close()
@@ -1685,6 +1968,8 @@ fun AddTxSheet(
                 label = { Text("Note (optional)") }, singleLine = true,
                 modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), colors = fieldColors()
             )
+
+            PayModeRow(payMode) { payMode = it }
 
             Text("Date & time", color = TextMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1835,7 +2120,10 @@ private val GuideItems = listOf(
     GuideItem(Icons.Rounded.PieChart, ExpenseNeon, "Category breakdown", "The donut shows where your money goes. Below it, each category lists its share, number of records and average spend."),
     GuideItem(Icons.Rounded.BarChart, AccentPurple, "Weekday pattern & heatmap", "See which weekday you spend most on, and a 5-week heatmap where brighter squares are higher-spending days."),
     GuideItem(Icons.Rounded.Share, Sky, "Export CSV", "Tap Export CSV in Insights to share the records of the selected period to any app, such as email, Drive or WhatsApp."),
-    GuideItem(Icons.Rounded.Storefront, Amber, "Debts (Udhaar)", "Tap the shop icon at the top. Tap + to note what you took on credit: which shop, how much, for what and when. Add payments as you pay back, or tap Paid in full. Set an optional pay-by date to see overdue debts in red."),
+    GuideItem(Icons.Rounded.Search, AccentNeon, "Search, filters & payment tags", "Use the search bar on Home to find notes, categories or amounts. Tap the filter icon to slice by Expense/Income, UPI/Cash/Card or category."),
+    GuideItem(Icons.Rounded.Storefront, Amber, "Udhaar (Debts)", "Open the Udhaar tab in the bottom dock. Debts are grouped by shop with totals. Tap + on Udhaar to log credit, record partial payments or mark Paid in full."),
+    GuideItem(Icons.Rounded.VisibilityOff, AccentPurple, "Privacy mode", "Tap the eye icon at the top (or toggle inside Vault) to instantly hide all ₹ amounts as ₹•••• when someone is nearby."),
+    GuideItem(Icons.Rounded.Widgets, IncomeNeon, "Vault: JSON backup & categories", "Open Vault to save a complete .json backup file to your phone or Drive, restore/merge any backup anytime, and edit or delete categories."),
     GuideItem(Icons.Rounded.Favorite, ExpenseNeon, "Private & offline", "All data stays on your phone. Nothing is uploaded. You can reopen this guide any time with the info button at the top.")
 )
 
@@ -1881,7 +2169,7 @@ fun GuideSheet(onDismiss: () -> Unit) {
                         contentAlignment = Alignment.Center
                     ) { Icon(Icons.Rounded.AccountBalanceWallet, null, tint = Color.White, modifier = Modifier.size(36.dp)) }
                     Spacer(Modifier.height(14.dp))
-                    Text("Welcome to SpendFlow", color = TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Black)
+                    Text("Welcome to Expense Tracker Pro", color = TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Black)
                     Spacer(Modifier.height(4.dp))
                     Text("Everything you can do, in one place", color = TextMuted, fontSize = 13.sp)
                 }
@@ -1985,7 +2273,7 @@ fun ShopGroupRow(g: ShopGroup, now: Long, settled: Boolean, expanded: Boolean, o
             Text(sub, color = if (late) ExpenseNeon else TextMuted, fontSize = 11.sp, maxLines = 1)
         }
         Spacer(Modifier.width(8.dp))
-        Text(formatAmount(g.total), color = if (settled) TextMuted else TextPrimary, fontWeight = FontWeight.Black, fontSize = 16.sp, maxLines = 1)
+        Text(fmtAmt(g.total, LocalPrivacy.current), color = if (settled) TextMuted else TextPrimary, fontWeight = FontWeight.Black, fontSize = 16.sp, maxLines = 1)
         Spacer(Modifier.width(4.dp))
         Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, tint = TextMuted)
     }
@@ -2062,11 +2350,12 @@ fun DebtRow(d: Debt, now: Long, onOpen: (Debt) -> Unit, modifier: Modifier = Mod
             }
             Spacer(Modifier.width(8.dp))
             Column(horizontalAlignment = Alignment.End) {
+                val hide = LocalPrivacy.current
                 Text(
-                    formatAmount(if (d.settled) d.amount else d.remaining),
+                    fmtAmt(if (d.settled) d.amount else d.remaining, hide),
                     color = if (d.settled) TextMuted else TextPrimary, fontWeight = FontWeight.Black, fontSize = 15.sp, maxLines = 1
                 )
-                if (!d.settled && d.paid > 0.0) Text("of " + formatAmount(d.amount), color = TextMuted, fontSize = 11.sp)
+                if (!d.settled && d.paid > 0.0) Text("of " + fmtAmt(d.amount, hide), color = TextMuted, fontSize = 11.sp)
                 if (late) Text("Overdue", color = ExpenseNeon, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 else if (!d.settled && d.dueTs > 0L) Text("Due " + dayLabel(d.dueTs, dayStart(now)), color = Amber, fontSize = 11.sp)
             }
