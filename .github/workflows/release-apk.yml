@@ -13,19 +13,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: "17"
           distribution: "temurin"
-          cache: "gradle"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.10'
 
       - name: Build release APK
-        run: |
-          chmod +x ./gradlew
-          ./gradlew assembleRelease
+        run: gradle assembleRelease --no-daemon --stacktrace
 
       - name: Sign APK with permanent secret key
         id: sign
@@ -50,9 +52,12 @@ jobs:
           VCODE="${VCODE:-1}"
           OUT_APK="ExpenseTrackerPro-v${VNAME}-b${VCODE}.apk"
 
-          RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" 2>/dev/null | head -n 1)
           if [ -z "$RAW_APK" ]; then
-            echo "ERROR: No APK found in app/build/outputs/apk/release."
+            RAW_APK=$(find app/build/outputs/apk -name "*.apk" 2>/dev/null | head -n 1)
+          fi
+          if [ -z "$RAW_APK" ]; then
+            echo "ERROR: No APK found under app/build/outputs/apk."
             exit 1
           fi
 
