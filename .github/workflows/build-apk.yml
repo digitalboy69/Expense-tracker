@@ -1,32 +1,86 @@
-name: Build SpendFlow Pro APK (R8)
+name: Build Expense Tracker Pro APK (Signed)
+
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+
 permissions:
   contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
+
       - name: Accept SDK Licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
       - name: Setup Gradle 8.10
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.10'
+
       - name: Compile R8-optimized release APK
-        run: gradle assembleRelease --stacktrace
-      - name: Publish to Releases
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Sign APK with permanent secret key
+        id: sign
+        env:
+          SIGNING_KEY_B64: ${{ secrets.SIGNING_KEY_B64 }}
+          SIGNING_CERT_B64: ${{ secrets.SIGNING_CERT_B64 }}
+        run: |
+          set -e
+          trap 'rm -f /tmp/release.pk8 /tmp/release.x509.pem unsigned.apk aligned.apk' EXIT
+
+          if [ -z "$SIGNING_KEY_B64" ] || [ -z "$SIGNING_CERT_B64" ]; then
+            echo "ERROR: SIGNING_KEY_B64 or SIGNING_CERT_B64 secret is missing."
+            exit 1
+          fi
+
+          echo "$SIGNING_KEY_B64" | tr -d '[:space:]' | base64 --decode > /tmp/release.pk8
+          echo "$SIGNING_CERT_B64" | tr -d '[:space:]' | base64 --decode > /tmp/release.x509.pem
+
+          VNAME=$(grep 'versionName' app/build.gradle.kts | head -n 1 | cut -d'"' -f2)
+          VCODE=$(grep 'versionCode' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+' | head -n 1)
+          VNAME="${VNAME:-3.1.1}"
+          VCODE="${VCODE:-1}"
+          OUT_APK="ExpenseTrackerPro-v${VNAME}-b${VCODE}.apk"
+
+          RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" 2>/dev/null | head -n 1)
+          if [ -z "$RAW_APK" ]; then
+            echo "ERROR: No APK found under app/build/outputs/apk/release."
+            exit 1
+          fi
+
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)
+
+          cp "$RAW_APK" unsigned.apk
+          zip -d unsigned.apk "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" 2>/dev/null || true
+          "$BUILD_TOOLS/zipalign" -f -p 4 unsigned.apk aligned.apk
+          "$BUILD_TOOLS/apksigner" sign --key /tmp/release.pk8 --cert /tmp/release.x509.pem --out "$OUT_APK" aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK"
+
+          echo "tag=v${VNAME}-b${VCODE}" >> "$GITHUB_OUTPUT"
+          echo "apk=${OUT_APK}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Signed APK to Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v3.0.${{ github.run_number }}"
-          gh release create "$TAG" app/build/outputs/apk/release/app-release.apk --title "SpendFlow Pro ($TAG)" --notes "R8-optimized build: faster, smaller, smoother."
+          TAG="${{ steps.sign.outputs.tag }}"
+          APK="${{ steps.sign.outputs.apk }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" --title "Expense Tracker Pro ($TAG)" --notes "Signed R8-optimized build."
+          fi
